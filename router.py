@@ -3,7 +3,7 @@ import httpx
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional
 from crypto import decrypt
-from registry import PROVIDER_BASE_URLS, parse_model
+from registry import OPENROUTER_FALLBACK, PROVIDER_BASE_URLS, parse_model
 
 import json
 import time
@@ -80,18 +80,23 @@ def _candidate_models(
 ) -> list[tuple[str, str, str]]:
     deprioritized = deprioritized_providers or set()
     preferred: List[tuple[str, str, str]] = []
-    deffered: List[tuple[str, str, str]] = []
+    deferred: List[tuple[str, str, str]] = []
+    fallback = []
     for entry in models:
         provider, upstream_model = parse_model(entry)
         if provider not in available_providers:
             continue
         triple = (entry, provider, upstream_model)
-        if provider in deprioritized:
-            deffered.append(triple)
+        # Cooldowns reorder personal candidates only. Eligibility, including
+        # exclusions, has already been resolved by effective_cascade.
+        if provider == "openrouter" and upstream_model == OPENROUTER_FALLBACK:
+            fallback = [triple]
+        elif provider in deprioritized:
+            deferred.append(triple)
         else:
             preferred.append(triple)
 
-    return preferred + deffered
+    return preferred + deferred + fallback
 
 
 def build_payload(body: Dict[str, Any], upstream_model: str) -> Dict[str, Any]:
@@ -119,8 +124,8 @@ async def route_chat_completion(
     )
     if not candidates:
         raise NoModelsAvailable(
-            "No enabled model matches your configured providers and preferences"
-            "Add a provider key, enable a model, or relax your exclusions"
+            "No eligible model for this tier. Select a model, connect OpenRouter, "
+            "or review your exclusions."
         )
     attempts: List[Attempt] = []
 
@@ -157,6 +162,8 @@ async def route_chat_completion(
                             key_label,
                         )
                     )
+                    if res.status_code == 410:
+                        break  # A retired model cannot be restored by rotating keys.
                     continue
 
                 data = res.json()
@@ -198,8 +205,8 @@ async def open_stream(
     )
     if not candidates:
         raise NoModelsAvailable(
-            "No enabled model matches your configured providers and preferences. "
-            "Add a provider key, enable a model, or relax your exclusions."
+            "No eligible model for this tier. Select a model, connect OpenRouter, "
+            "or review your exclusions."
         )
     attempts: List[Attempt] = []
     client = httpx.AsyncClient(timeout=_STREAM_TIMEOUT)
@@ -212,8 +219,9 @@ async def open_stream(
                 api_key = decrypt(encrypted_key)
                 base_payload = build_payload(body, upstream_model)
                 base_payload["stream"] = True
-                # Prefer usage in-stream when supported; retry without
-                # stream_options on 4xx before failing over to the next key.
+                # A client may already have supplied stream_options. The
+                # compatibility retry must actually omit that field.
+                base_payload.pop("stream_options", None)
                 stream_payloads = [
                     {**base_payload, "stream_options": {"include_usage": True}},
                     base_payload,
@@ -245,7 +253,11 @@ async def open_stream(
                                 model_entry, provider, res.status_code, text, key_label
                             )
                         )
-                        if variant_idx < len(stream_payloads) - 1:
+                        if (
+                            variant_idx == 0
+                            and res.status_code in (400, 422)
+                            and "stream_options" in text.lower()
+                        ):
                             continue
                         break
                     attempts.append(
@@ -260,8 +272,8 @@ async def open_stream(
                         key_label=key_label,
                         attempts=attempts,
                     )
-        # No candidate started streaing
-        await client.aclose()
+                if attempts[-1].status == 410:
+                    break
         raise AllProvidersFailed(attempts)
     except BaseException:
         await client.aclose()

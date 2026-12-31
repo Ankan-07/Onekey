@@ -79,7 +79,7 @@ CONNECTED = {"nim", "openrouter"}
     ],
 )
 def test_cascade_orders_personal_tiers(rows, tier, expected):
-    assert effective_cascade(rows, tier, CONNECTED) == expected
+    assert effective_cascade(rows, tier, CONNECTED) == expected + ["openrouter/free"]
 
 
 def test_empty_list_never_invents_selections():
@@ -103,7 +103,25 @@ def test_preferred_provider_still_preserves_tier_priority(rows):
         "nim/second",
         "nim/low",
         "openrouter/vendor/first",
+        "openrouter/free",
     ]
+
+
+@pytest.mark.parametrize("tier", ["low", "medium", "high"])
+def test_fallback_is_the_only_default_for_connected_openrouter(tier):
+    assert effective_cascade([], tier, CONNECTED) == ["openrouter/free"]
+    assert effective_cascade([], tier, CONNECTED, excluded_providers=["openrouter"]) == []
+    assert parse_model("openrouter/free") == ("openrouter", "openrouter/free")
+
+
+def test_legacy_fallback_aliases_cannot_duplicate_or_bypass_exclusion():
+    aliases = ["openrouter/free", "openrouter/openrouter/free"]
+    rows = [selection(name) for name in aliases] + [selection("nim/personal")]
+    assert effective_cascade(rows, "medium", CONNECTED, preferred_providers=["openrouter"]) == [
+        "nim/personal", "openrouter/free"
+    ]
+    for alias in aliases:
+        assert effective_cascade(rows, "medium", CONNECTED, excluded_models=[alias]) == ["nim/personal"]
 
 
 def test_duplicate_disabled_and_unavailable():

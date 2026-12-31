@@ -2,7 +2,9 @@
 # Responsible for verifying authentication, provider key enforcement, rate limiting, and request payload routing across /v1/ endpoints.
 # Must NEVER issue actual network requests to live LLM providers (uses mock router calls).
 
+import json
 import os
+import httpx
 from unittest.mock import AsyncMock, patch
 import pytest
 
@@ -81,6 +83,72 @@ def test_authenticated_catalog_and_routing_share_selection_rules():
     response = client.get("/v1/models", headers={"Authorization": f"Bearer {token}"})
     assert [m["id"] for m in response.json()["data"] if m["owned_by"] == "groq"] == ["groq/chosen"]
     assert all(not entries for entries in client.get("/models").json()["tiers"].values())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("scenario", ["empty", "success", "retired", "failed", "excluded"])
+def test_free_fallback_through_chat_endpoint(stream, scenario):
+    token, uid = _create_user_and_key()
+    _add_provider_key(uid, "openrouter")
+    if scenario in ("success", "retired", "failed"):
+        _add_provider_key(uid, "nim")
+        with SessionLocal.begin() as db:
+            db.add(ProviderKey(user_id=uid, provider="nim", key_label="backup",
+                               encrypted_key=encrypt("second-test-key")))
+            db.add(UserModel(user_id=uid, model_entry="nim/vendor/personal",
+                             tier="low", is_custom=True))
+            db.add(UserPreference(user_id=uid, preferred_providers=["openrouter"]))
+    elif scenario == "excluded":
+        with SessionLocal.begin() as db:
+            db.add(UserPreference(user_id=uid, excluded_providers=["openrouter"]))
+
+    sent = []
+
+    def upstream(request):
+        model = json.loads(request.content)["model"]
+        sent.append(model)
+        if model == "vendor/personal":
+            assert request.url.host == "integrate.api.nvidia.com"
+            if scenario != "success":
+                return httpx.Response(410, text="model retired")
+        else:
+            assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
+            assert model == "openrouter/free"
+            if scenario == "failed":
+                return httpx.Response(429, text="rate limited")
+        if stream:
+            return httpx.Response(200, text="data: [DONE]\n\n")
+        return httpx.Response(200, json={"model": model, "choices": []})
+
+    transport = httpx.MockTransport(upstream)
+    with patch("router.httpx.AsyncClient", return_value=httpx.AsyncClient(transport=transport)), patch(
+        "main._cooling_down_providers", return_value={"nim"}
+    ):
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"model": "onekey-high", "stream": stream,
+                  "messages": [{"role": "user", "content": "hello"}]},
+        )
+    if scenario == "excluded":
+        assert response.status_code == 409 and not sent
+        return
+    expected = [] if scenario == "empty" else ["vendor/personal"]
+    if scenario != "success":
+        expected.append("openrouter/free")
+    assert sent == expected
+    if scenario == "failed":
+        assert response.status_code == 502
+        failures = response.json()["error"]["failed_attempts"]
+        assert [attempt["status"] for attempt in failures] == [410, 429]
+        assert failures[-1]["model"] == "openrouter/free"
+    else:
+        assert response.status_code == 200
+        if stream:
+            assert "data: [DONE]" in response.text
+            assert response.headers["X-Onekey-Model"].endswith(expected[-1])
+        else:
+            assert response.json()["model"] == expected[-1]
 
 
 def test_inference_no_auth_returns_401():

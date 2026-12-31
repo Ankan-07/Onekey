@@ -14,9 +14,7 @@ import httpx
 from cryptography.exceptions import InvalidTag
 
 from crypto import decrypt, hash_token
-from registry import PROVIDER_BASE_URLS
-
-OPENROUTER_FALLBACK = "openrouter/free"
+from registry import OPENROUTER_FALLBACK, PROVIDER_BASE_URLS
 
 
 class DiscoveryError(Exception):

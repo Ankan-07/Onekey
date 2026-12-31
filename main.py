@@ -32,7 +32,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 import anthropic_adapter
-from discovery import OPENROUTER_FALLBACK, invalidate_catalog, load_catalogs
+from discovery import invalidate_catalog, load_catalogs
 from crypto import encrypt, hash_token, mask_token
 from models import (
     OneKey,
@@ -46,6 +46,7 @@ from models import (
     init_db,
 )
 from registry import (
+    OPENROUTER_FALLBACK,
     SUPPORTED_PROVIDERS,
     TIER_ORDER,
     effective_cascade,
@@ -1394,6 +1395,8 @@ def list_v1_models(
     connected = set(_load_provider_keys(db, user_id))
     # High includes every lower tier, with duplicates and exclusions resolved.
     for entry in _routing_models(db, user_id, "high", connected):
+        if entry == OPENROUTER_FALLBACK:
+            continue  # Automatic only, never advertise as a selectable model.
         data.append(
             {
                 "id": entry,

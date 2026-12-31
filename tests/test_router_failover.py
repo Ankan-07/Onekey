@@ -170,7 +170,7 @@ async def test_open_stream_retries_without_stream_options_before_failover():
 @pytest.mark.asyncio
 async def test_open_stream_fails_over_to_second_provider():
     """
-    Candidate 1 (groq) returns 429 on both stream variants.
+    Candidate 1 (groq) returns 429. Removing stream options cannot fix quota.
     open_stream fails over to candidate 2 (cerebras) which returns 200.
     """
     enc_groq_key = encrypt("sk-groq-fake-key")
@@ -192,8 +192,7 @@ async def test_open_stream_fails_over_to_second_provider():
     async def fake_send(req, stream=True):
         nonlocal send_call_count
         send_call_count += 1
-        # groq gets 2 variant attempts, both fail with 429; 3rd call is cerebras which returns 200
-        if send_call_count <= 2:
+        if send_call_count == 1:
             return resp_429
         return resp_200
 
@@ -210,6 +209,6 @@ async def test_open_stream_fails_over_to_second_provider():
             },
         )
 
-    assert send_call_count == 3  # 2 for groq (variant 1 & 2), 1 for cerebras
+    assert send_call_count == 2
     assert handle.provider == "cerebras"
     assert handle.response.status_code == 200

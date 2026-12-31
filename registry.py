@@ -71,6 +71,7 @@ def provider_catalog(overrides=None):
 
 
 TIER_ORDER = ("high", "medium", "low")
+OPENROUTER_FALLBACK = "openrouter/free"
 
 # Map a model entry's leading token to its provider when there's no "/" prefix.
 # These are the "bare" model name prefixes that imply a provider.
@@ -92,6 +93,9 @@ def parse_model(entry: str) -> Tuple[str, str]:
 
     Bare entries are mapped to a provider by their leading token.
     """
+    # For this virtual model, the provider prefix is part of the upstream ID.
+    if entry == OPENROUTER_FALLBACK:
+        return "openrouter", OPENROUTER_FALLBACK
     if "/" in entry:
         provider, model = entry.split("/", 1)
         if provider in PROVIDER_BASE_URLS:
@@ -113,7 +117,7 @@ def effective_cascade(
     excluded_providers: Sequence[str] = (),
     preferred_providers: Sequence[str] = (),
 ) -> list[str]:
-    """Cascade down from the requested tier using only personal selections."""
+    """Cascade down through personal selections, then use the eligible free router."""
     if effort not in TIER_ORDER:
         raise ValueError(f"Unknown effort {effort!r}")
 
@@ -129,6 +133,8 @@ def effective_cascade(
             continue
         entry = selection["model_entry"]
         provider, model = parse_model(entry)
+        if provider == "openrouter" and model == OPENROUTER_FALLBACK:
+            continue
         if provider not in allowed or entry in excluded_models:
             continue
         by_tier[tier].append((selection["priority"], entry))
@@ -145,4 +151,10 @@ def effective_cascade(
     if preferred_providers:
         rank = {p: i for i, p in enumerate(preferred_providers)}
         ordered.sort(key=lambda entry: rank.get(parse_model(entry)[0], len(rank)))
+    if (
+        "openrouter" in allowed
+        and OPENROUTER_FALLBACK not in excluded_models
+        and f"openrouter/{OPENROUTER_FALLBACK}" not in excluded_models
+    ):
+        ordered.append(OPENROUTER_FALLBACK)
     return ordered
