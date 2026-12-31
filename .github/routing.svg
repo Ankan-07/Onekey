@@ -32,7 +32,7 @@
     <rect x="360" y="45" width="210" height="38" rx="9" fill="none" stroke="#F87171" stroke-width="1.8" opacity="0">
       <animate attributeName="opacity" dur="5s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.25;0.28;0.5;0.56;1" />
     </rect>
-    <text x="420" y="69" text-anchor="middle" fill="currentColor">gemini-2.5-pro</text>
+    <text x="420" y="69" text-anchor="middle" fill="currentColor">First choice</text>
     <text x="548" y="69" text-anchor="middle" font-size="12" font-weight="700" fill="#F87171" opacity="0">
       429
       <animate attributeName="opacity" dur="5s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.25;0.28;0.5;0.56;1" />
@@ -43,7 +43,7 @@
     <rect x="360" y="99" width="210" height="38" rx="9" fill="none" stroke="#34D399" stroke-width="1.8" opacity="0">
       <animate attributeName="opacity" dur="5s" repeatCount="indefinite" values="0;0;1;1;0" keyTimes="0;0.52;0.56;0.95;1" />
     </rect>
-    <text x="420" y="123" text-anchor="middle" fill="currentColor">deepseek-r1</text>
+    <text x="420" y="123" text-anchor="middle" fill="currentColor">Next choice</text>
     <text x="548" y="124" text-anchor="middle" font-size="15" font-weight="700" fill="#34D399" opacity="0">
       ✓
       <animate attributeName="opacity" dur="5s" repeatCount="indefinite" values="0;0;1;1;0" keyTimes="0;0.52;0.56;0.95;1" />
@@ -51,7 +51,7 @@
 
     <!-- C: never reached -->
     <rect x="360" y="156" width="210" height="38" rx="9" fill="none" stroke="#8B949E" stroke-opacity="0.28" stroke-width="1.5" />
-    <text x="420" y="180" text-anchor="middle" fill="#8B949E" fill-opacity="0.55">mistral-large</text>
+    <text x="420" y="180" text-anchor="middle" fill="#8B949E" fill-opacity="0.55">openrouter/free</text>
     <text x="548" y="180" text-anchor="middle" font-size="11" fill="#8B949E" fill-opacity="0.55">idle</text>
   </g>
 

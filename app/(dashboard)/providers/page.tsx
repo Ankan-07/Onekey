@@ -11,6 +11,7 @@ import { useAuth } from "@/lib/auth";
 import { useApi, api } from "@/lib/api";
 import { PROVIDERS, ProviderMeta } from "@/lib/catalog";
 import {
+  DiscoveryResponse,
   ListProviderKeysResponse,
   ProviderHealthResponse,
   ProviderKeyInfo,
@@ -57,6 +58,10 @@ export default function ProvidersPage() {
     ready && userId ? `/users/${userId}/providers/health` : null
   );
 
+  const discovery = useApi<DiscoveryResponse>(
+    ready && userId && keysData?.keys.length ? `/users/${userId}/models/discover` : null
+  );
+
   const providerKeysList = keysData?.keys ?? [];
   const healthDict = healthData?.providers ?? {};
 
@@ -80,11 +85,12 @@ export default function ProvidersPage() {
         provider: selectedProvider.slug,
         api_key: apiKey.trim(),
         key_label: keyLabel.trim() || "default",
-        ...(accountId.trim() ? { account_id: accountId.trim() } : {}),
+        ...(selectedProvider.slug === "cf" ? { account_id: accountId.trim() } : {}),
       });
 
       toast.success(`Key added for ${selectedProvider.name}`);
-      mutateKeys();
+      await mutateKeys();
+      if (keysData?.keys.length) await discovery.mutate();
       mutateHealth();
       setApiKey("");
       setAccountId("");
@@ -102,7 +108,8 @@ export default function ProvidersPage() {
     try {
       await api.del(`/users/${userId}/keys/${deleteTarget.keyId}`);
       toast.success("Provider key deleted");
-      mutateKeys();
+      await mutateKeys();
+      if (keysData?.keys.length) await discovery.mutate();
       mutateHealth();
     } catch (err: any) {
       toast.error(err?.message || "Failed to delete key");
@@ -118,7 +125,7 @@ export default function ProvidersPage() {
         description="Configure your upstream LLM provider API keys for automatic failover and routing."
         actions={
           <Badge variant="coral" className="py-1 px-3">
-            {connectedProviders.size} / 12 Connected
+            {connectedProviders.size} / {PROVIDERS.length} Connected
           </Badge>
         }
       />
@@ -134,6 +141,7 @@ export default function ProvidersPage() {
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
         {PROVIDERS.map((provider) => {
           const isConnected = connectedProviders.has(provider.slug);
+          const catalog = discovery.data?.providers[provider.slug];
           const pHealth = healthDict[provider.slug];
           const pKeys = providerKeysList.filter((k) => k.provider === provider.slug);
 
@@ -143,6 +151,13 @@ export default function ProvidersPage() {
               className={`cursor-pointer transition-all hover:border-hairline/50 hover:bg-surface-dark-elevated/40 ${
                 isConnected ? "border-hairline/30" : "border-hairline/15 opacity-80"
               }`}
+              role="button" tabIndex={0}
+              onKeyDown={e => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setSelectedProvider(provider);
+                }
+              }}
               onClick={() => setSelectedProvider(provider)}
             >
               <CardHeader className="pb-3">
@@ -175,22 +190,13 @@ export default function ProvidersPage() {
                   {provider.tagline}
                 </p>
 
-                {/* Free models tags */}
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {provider.freeModels.slice(0, 3).map((m) => (
-                    <span
-                      key={m}
-                      className="rounded bg-surface-dark-soft px-2 py-0.5 font-mono text-[11px] text-on-dark border border-hairline/10"
-                    >
-                      {m}
-                    </span>
-                  ))}
-                  {provider.freeModels.length > 3 && (
-                    <span className="rounded bg-surface-dark-soft px-2 py-0.5 font-mono text-[11px] text-muted-soft">
-                      +{provider.freeModels.length - 3} more
-                    </span>
-                  )}
-                </div>
+                {isConnected && (
+                  <p className="text-xs text-on-dark">
+                    {discovery.error ? "Catalog unavailable" : !catalog ? "Checking models…" :
+                      catalog.status === "fresh" ? `${catalog.models.length} models listed` :
+                      catalog.errors[0] || "Catalog unavailable"}
+                  </p>
+                )}
 
                 <div className="flex items-center justify-between pt-2 text-xs border-t border-hairline/10 text-muted-soft font-mono">
                   <span>{pKeys.length} key{pKeys.length === 1 ? "" : "s"} added</span>
@@ -206,7 +212,12 @@ export default function ProvidersPage() {
 
       {/* Provider Details & Add Key Dialog */}
       {selectedProvider && (
-        <Dialog open={Boolean(selectedProvider)} onOpenChange={() => setSelectedProvider(null)}>
+        <Dialog open={Boolean(selectedProvider)} onOpenChange={() => {
+          setApiKey("");
+          setAccountId("");
+          setKeyLabel("default");
+          setSelectedProvider(null);
+        }}>
           <DialogContent className="sm:max-w-xl">
             <DialogHeader>
               <div className="flex items-center gap-3">
@@ -312,7 +323,12 @@ export default function ProvidersPage() {
             </div>
 
             <DialogFooter className="mt-4">
-              <Button variant="ghost" onClick={() => setSelectedProvider(null)}>
+              <Button variant="ghost" onClick={() => {
+                setApiKey("");
+                setAccountId("");
+                setKeyLabel("default");
+                setSelectedProvider(null);
+              }}>
                 Cancel
               </Button>
               <Button onClick={handleAddKey} disabled={submitting}>

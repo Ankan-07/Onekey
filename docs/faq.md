@@ -14,9 +14,7 @@ control the cascade and can customize tiers per user.
 
 Twelve providers are integrated: Gemini, Groq, Cerebras, Mistral, DeepSeek,
 OpenRouter, Together, Cohere, NVIDIA NIM, SambaNova, Hugging Face, and
-Cloudflare Workers AI. The dashboard catalog lists free-tier models per
-provider; the default tier cascades use a curated subset defined in
-`registry.py`.
+Cloudflare Workers AI. Discovery reads the catalogs of connected providers. Availability and pricing vary by account.
 
 ### Does Onekey store prompts?
 
@@ -30,7 +28,7 @@ compliance requirements before production use.
 
 The gateway builds a cascade starting with high-tier models, then falls through
 medium and low if needed. Within each tier, models are tried in priority order
-with user overrides applied.
+with provider preferences and cooldowns applied. An eligible OpenRouter connection adds a final free fallback.
 
 ### How do Claude model names map to tiers?
 
@@ -42,14 +40,11 @@ with user overrides applied.
 
 The same cascade runs whether you call `/v1/chat/completions`,
 `/v1/responses` (Codex CLI), or `/v1/messages` (Claude Code) with
-`onekey-medium` or `/v1/messages` with `claude-sonnet-4-6`. All upstream
-models are free-tier.
+`onekey-medium` or `/v1/messages` with `claude-sonnet-4-6`. Selected models may incur provider charges.
 
 ### Can I force a specific model?
 
-Pin models via the **Models** page or management API. Disable models you do not
-want in the cascade. Direct upstream model IDs are also accepted if you have a
-key for that provider.
+Select a single model and exclude unwanted providers, including OpenRouter if you want to disable its fallback. The gateway chooses by tier. Passing an upstream ID does not force that model.
 
 ### How long do cooldowns last?
 

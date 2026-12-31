@@ -65,8 +65,10 @@ export interface ProviderHealthResponse {
 }
 
 export interface UserModel {
-  /** Opaque base64-encoded model id — use as-is for PUT/DELETE requests. */
+  /** Stable selection ID for tier moves, updates and removal. */
   id: string;
+  model: string;
+  available: boolean | null;
   model_entry: string;
   provider: string;
   tier: Tier;
@@ -79,7 +81,24 @@ export interface UserModel {
 
 export interface ListModelsResponse {
   user_id: string;
-  models: UserModel[];
+  models: Record<Tier, UserModel[]>;
+}
+
+export interface DiscoveredModel {
+  provider: string;
+  model: string;
+  name: string;
+  pricing: "free" | "paid" | "unknown";
+  chat_verified: boolean;
+}
+
+export interface DiscoveryResponse {
+  user_id: string;
+  providers: Record<string, {
+    models: DiscoveredModel[];
+    status: "fresh" | "partial" | "stale" | "error" | "unsupported";
+    errors: string[];
+  }>;
 }
 
 export interface Preferences {

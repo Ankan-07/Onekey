@@ -14,11 +14,8 @@ import httpx
 from cryptography.exceptions import InvalidTag
 
 from crypto import decrypt, hash_token
-from registry import OPENROUTER_FALLBACK, PROVIDER_BASE_URLS
-
-
-class DiscoveryError(Exception):
-    """A failed refresh must not be mistaken for an empty provider catalog."""
+from provider_catalogs import DiscoveryError, chat_candidate, fetch_catalog
+from registry import Credential, OPENROUTER_FALLBACK, PROVIDER_BASE_URLS
 
 
 @dataclass(frozen=True)
@@ -81,42 +78,38 @@ def _normalize(provider: str, payload: object) -> list[DiscoveredModel]:
                 raise DiscoveryError("OpenRouter omitted model modalities")
             if "text" not in inputs or "text" not in outputs:
                 continue
-            pricing = _pricing(row.get("pricing"))
+            verified = True
         else:
-            # NIM's list has no capability metadata. Exclude recognizable
-            # specialized tasks and leave the remaining candidates unverified.
-            task_markers = (
-                "embed",
-                "rerank",
-                "guard",
-                "detector",
-                "clip",
-                "pii",
-                "calibration",
-                "decision",
-                "decider",
-                "transcri",
-                "reward",
-            )
-            if any(marker in model.lower() for marker in task_markers):
+            eligible, verified = chat_candidate(provider, row)
+            if not eligible:
                 continue
-            pricing = "unknown"
 
+        prices = row.get("pricing")
+        if provider == "together" and isinstance(prices, dict):
+            prices = {
+                **prices,
+                "prompt": prices.get("input"),
+                "completion": prices.get("output"),
+            }
+        pricing = _pricing(prices)
         name = row.get("name")
         models[model] = DiscoveredModel(
             provider=provider,
             model=model,
             name=name.strip() if isinstance(name, str) and name.strip() else model,
             pricing=pricing,
-            chat_verified=provider == "openrouter",
+            chat_verified=verified,
         )
     return sorted(models.values(), key=lambda item: item.name.casefold())
 
 
 async def discover_models(
-    client: httpx.AsyncClient, provider: str, api_key: str
+    client: httpx.AsyncClient,
+    provider: str,
+    api_key: str,
+    account_id: str | None = None,
 ) -> list[DiscoveredModel]:
-    if provider not in ("nim", "openrouter"):
+    if provider not in PROVIDER_BASE_URLS:
         raise DiscoveryError("Discovery is unsupported for this provider")
     if (
         not api_key
@@ -125,25 +118,7 @@ async def discover_models(
         or " " in api_key
     ):
         raise DiscoveryError("Invalid provider key format")
-    try:
-        response = await client.get(
-            f"{PROVIDER_BASE_URLS[provider]}/models",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=15.0,
-            follow_redirects=False,
-        )
-    except httpx.RequestError as exc:
-        raise DiscoveryError(
-            f"{provider} discovery failed ({type(exc).__name__})"
-        ) from None
-    if not response.is_success:
-        raise DiscoveryError(
-            f"{provider} discovery returned HTTP {response.status_code}"
-        )
-    try:
-        payload = response.json()
-    except ValueError:
-        raise DiscoveryError(f"{provider} returned invalid JSON") from None
+    payload = await fetch_catalog(client, provider, api_key, account_id)
     return _normalize(provider, payload)
 
 
@@ -160,8 +135,10 @@ def invalidate_catalog(user_id: str, provider: str) -> None:
             _cache.pop(key, None)
 
 
-async def _credential_catalog(client, user_id, provider, encrypted_key, refresh):
-    key = (user_id, provider, hash_token(encrypted_key))
+async def _credential_catalog(
+    client, user_id, provider, encrypted_key, refresh, account_id=None
+):
+    key = (user_id, provider, hash_token(encrypted_key + ":" + (account_id or "")))
     requested = monotonic()
     async with _locks.setdefault(key, asyncio.Lock()):
         cached = _cache.get(key)
@@ -176,7 +153,7 @@ async def _credential_catalog(client, user_id, provider, encrypted_key, refresh)
         except (InvalidTag, ValueError):
             return None, "Cannot decrypt a stored provider key"
         try:
-            models = await discover_models(client, provider, api_key)
+            models = await discover_models(client, provider, api_key, account_id)
         except DiscoveryError as exc:
             if cached:
                 # A failed manual refresh must not look fresh to the next reader.
@@ -197,17 +174,19 @@ class Catalog:
 
 
 async def load_catalogs(
-    user_id: str, keys: dict[str, list[tuple[str, str]]], *, refresh: bool = False
+    user_id: str, keys: dict[str, list[Credential]], *, refresh: bool = False
 ) -> dict[str, Catalog]:
     async with httpx.AsyncClient(limits=httpx.Limits(max_connections=8)) as client:
 
         async def load_provider(provider: str) -> Catalog:
-            if provider not in ("nim", "openrouter"):
+            if provider not in PROVIDER_BASE_URLS:
                 return Catalog([], "unsupported", ["Discovery is not available yet"])
             results = await asyncio.gather(
                 *(
-                    _credential_catalog(client, user_id, provider, encrypted, refresh)
-                    for _, encrypted in keys[provider]
+                    _credential_catalog(
+                        client, user_id, provider, encrypted, refresh, *account
+                    )
+                    for _, encrypted, *account in keys[provider]
                 )
             )
             models = {}

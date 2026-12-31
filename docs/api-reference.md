@@ -23,7 +23,7 @@ Provider catalog metadata (12 providers).
 
 ### `GET /models`
 
-Full model registry including tier assignments.
+Returns the public tier names with empty arrays. Use the authenticated models endpoints for personal selections.
 
 ## Gateway — OpenAI-compatible
 
@@ -182,14 +182,37 @@ Supported `provider` values: `gemini`, `groq`, `cerebras`, `mistral`,
 `deepseek`, `openrouter`, `together`, `cohere`, `nim`, `sambanova`, `hf`,
 `cf`.
 
+Cloudflare keys require an additional `account_id` field containing 32 hexadecimal characters. This identifier is stored separately from the encrypted API key.
+
 ### Models
 
-| Method | Path | Description |
+All paths below are relative to `/users/{user_id}/models` and require the owner's Supabase JWT.
+
+| Method | Suffix | Result |
 | --- | --- | --- |
-| `GET` | `/users/{user_id}/models` | Effective model table |
-| `PUT` | `/users/{user_id}/models/{model_id}` | Enable/disable, set priority |
-| `POST` | `/users/{user_id}/models` | Add custom model entry |
-| `DELETE` | `/users/{user_id}/models/{model_id}` | Remove override |
+| GET | `/discover` | Catalogs grouped by connected provider |
+| POST | `/refresh` | Bypass the local cache and fetch again |
+| GET | none | Personal selections grouped under `models.high`, `models.medium`, `models.low` |
+| POST | `/tier` | Add up to 500 selections in one transaction, defaulting to medium |
+| POST | none | Add one discovered model using `provider`, `model`, optional `priority` and `tier` |
+| PUT | `/{model_id}` | Set `enabled`, one-based `priority`, or `tier`. Moves append to the destination. |
+| DELETE | `/{model_id}` | Remove the personal selection and close the priority gap |
+
+Read `providers[slug].status` before selecting. A successful HTTP response can include individual provider errors. Only `fresh` results can be added. `partial` indicates a credential failed, `stale` indicates a previous catalog, and `error` means no usable result. An unsupported integration reports `unsupported`. Check `errors` for the reason. A model's `chat_verified` flag reflects capability metadata, not a successful inference.
+
+Example body for `POST /users/{user_id}/models/tier` using illustrative IDs from discovery
+
+```json
+{
+  "tier": "medium",
+  "models": [
+    {"provider": "nim", "model": "vendor/example-chat"},
+    {"provider": "openrouter", "model": "vendor/example:free"}
+  ]
+}
+```
+
+Copy the exact upstream `model` from discovery. Use the returned numeric selection ID for edits. For example, send `{"tier":"high"}` to `PUT /users/{user_id}/models/42`. Duplicates return 409, disconnected or unknown selections return 400, and incomplete catalogs return 503. A failed batch saves no rows. The automatic fallback cannot be selected manually.
 
 ### Preferences
 

@@ -90,6 +90,7 @@ class ProviderKey(Base):
     provider: Mapped[str] = mapped_column(String, index=True, nullable=False)
     key_label: Mapped[str] = mapped_column(String, nullable=False, default="default")
     encrypted_key: Mapped[str] = mapped_column(String, nullable=False)
+    account_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(
         DateTime, default=_utcnow, onupdate=_utcnow
@@ -168,12 +169,10 @@ class ProviderHealth(Base):
 
 
 class UserModel(Base):
-    """Per-user override of, or addition to, the global model registry."""
+    """One personal tier assignment per model. Legacy overrides remain unselected."""
 
     __tablename__ = "user_models"
-    __table_args__ = (
-        UniqueConstraint("user_id", "model_entry", name="uq_user_model"),
-    )
+    __table_args__ = (UniqueConstraint("user_id", "model_entry", name="uq_user_model"),)
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(

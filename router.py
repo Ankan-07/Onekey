@@ -3,7 +3,7 @@ import httpx
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional
 from crypto import decrypt
-from registry import OPENROUTER_FALLBACK, PROVIDER_BASE_URLS, parse_model
+from registry import Credential, OPENROUTER_FALLBACK, parse_model, provider_base_url
 
 import json
 import time
@@ -17,9 +17,7 @@ COOLDOWN_SECONDS = 60
 _rr_cursor: Dict[str, int] = {}
 
 
-def _rotate_keys(
-    keys: List[tuple[str, str]], rotation_key: str
-) -> List[tuple[str, str]]:
+def _rotate_keys(keys: List[Credential], rotation_key: str) -> List[Credential]:
     if len(keys) <= 1:
         return list(keys)
     idx = _rr_cursor.get(rotation_key, 0) % len(keys)
@@ -114,7 +112,7 @@ async def route_chat_completion(
     *,
     models: List[str],
     body: Dict[str, Any],
-    provider_keys: Dict[str, List[tuple[str, str]]],
+    provider_keys: Dict[str, List[Credential]],
     deprioritized_providers: Optional[set[str]],
     rotation_id: str = "",
     effort: str = "",
@@ -131,11 +129,17 @@ async def route_chat_completion(
 
     async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
         for model_entry, provider, upstream_model in candidates:
-            base_url = PROVIDER_BASE_URLS[provider]
             payload = build_payload(body, upstream_model)
             keys = _rotate_keys(provider_keys[provider], f"{rotation_id}:{provider}")
 
-            for key_label, encrypted_key in keys:
+            for key_label, encrypted_key, *account in keys:
+                try:
+                    base_url = provider_base_url(provider, *account)
+                except ValueError as exc:
+                    attempts.append(
+                        Attempt(model_entry, provider, 400, str(exc), key_label)
+                    )
+                    continue
                 api_key = decrypt(encrypted_key)
                 try:
                     res = await client.post(
@@ -196,7 +200,7 @@ async def open_stream(
     *,
     models: List[str],
     body: Dict[str, Any],
-    provider_keys: Dict[str, List[tuple[str, str]]],
+    provider_keys: Dict[str, List[Credential]],
     deprioritized_providers: Optional[set[str]] = None,
     rotation_id: str = "",
 ) -> StreamHandle:
@@ -212,10 +216,16 @@ async def open_stream(
     client = httpx.AsyncClient(timeout=_STREAM_TIMEOUT)
     try:
         for model_entry, provider, upstream_model in candidates:
-            base_url = PROVIDER_BASE_URLS[provider]
             keys = _rotate_keys(provider_keys[provider], f"{rotation_id}:{provider}")
 
-            for key_label, encrypted_key in keys:
+            for key_label, encrypted_key, *account in keys:
+                try:
+                    base_url = provider_base_url(provider, *account)
+                except ValueError as exc:
+                    attempts.append(
+                        Attempt(model_entry, provider, 400, str(exc), key_label)
+                    )
+                    continue
                 api_key = decrypt(encrypted_key)
                 base_payload = build_payload(body, upstream_model)
                 base_payload["stream"] = True

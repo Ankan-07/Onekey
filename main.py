@@ -17,7 +17,6 @@ from typing import (
     List,
     Literal,
     Optional,
-    Tuple,
 )
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request, status
@@ -46,12 +45,14 @@ from models import (
     init_db,
 )
 from registry import (
+    Credential,
     OPENROUTER_FALLBACK,
     SUPPORTED_PROVIDERS,
     TIER_ORDER,
     effective_cascade,
     parse_model,
     provider_catalog,
+    provider_base_url,
 )
 import responses_adapter
 from router import (
@@ -314,6 +315,7 @@ class StoreKeyRequest(BaseModel):
     provider: str
     api_key: str
     key_label: str = "default"
+    account_id: Optional[str] = None
 
 
 class StoreKeyResponse(BaseModel):
@@ -433,7 +435,7 @@ def _all_failed_error(exc: AllProvidersFailed) -> JSONResponse:
     )
 
 
-def _load_provider_keys(db: Session, user_id: str) -> Dict[str, List[Tuple[str, str]]]:
+def _load_provider_keys(db: Session, user_id: str) -> Dict[str, List[Credential]]:
     """Load all configured provider keys for a user grouped by provider name."""
     keys = (
         db.query(ProviderKey)
@@ -441,9 +443,11 @@ def _load_provider_keys(db: Session, user_id: str) -> Dict[str, List[Tuple[str, 
         .order_by(ProviderKey.id)
         .all()
     )
-    result: Dict[str, List[Tuple[str, str]]] = {}
+    result: Dict[str, List[Credential]] = {}
     for pk in keys:
-        result.setdefault(pk.provider, []).append((pk.key_label, pk.encrypted_key))
+        result.setdefault(pk.provider, []).append(
+            (pk.key_label, pk.encrypted_key, pk.account_id)
+        )
     return result
 
 
@@ -549,7 +553,10 @@ def _load_user_or_404(db: Session, user_id: str, *, lock: bool = False) -> User:
     """Fetch user by ID or raise HTTP 404 Not Found."""
     query = db.query(User).filter(User.id == user_id)
     # A per-user row lock serializes edits even when a tier is still empty.
-    if lock:
+    if lock and db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Reserve the writer before reading priorities.
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    elif lock:
         query = query.with_for_update()
     user = query.first()
     if not user:
@@ -756,6 +763,13 @@ def store_provider_key(
             detail=f"Unsupported provider '{body.provider}'. Supported providers are: {supported}",
         )
 
+    if body.provider == "cf":
+        try:
+            provider_base_url("cf", body.account_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    elif body.account_id is not None:
+        raise HTTPException(400, "Only Cloudflare uses an account ID.")
     enc_key = encrypt(body.api_key)
     existing = (
         db.query(ProviderKey)
@@ -769,6 +783,7 @@ def store_provider_key(
 
     if existing:
         existing.encrypted_key = enc_key
+        existing.account_id = body.account_id
         existing.updated_at = _utcnow()
         status_str = "updated"
         key_row = existing
@@ -778,6 +793,7 @@ def store_provider_key(
             provider=body.provider,
             key_label=body.key_label,
             encrypted_key=enc_key,
+            account_id=body.account_id,
         )
         db.add(key_row)
         status_str = "created"
@@ -1509,7 +1525,7 @@ async def _stream_chat(
     key: OneKey,
     effort: str,
     forward_body: Dict[str, Any],
-    provider_keys: Dict[str, List[Tuple[str, str]]],
+    provider_keys: Dict[str, List[Credential]],
     models: List[str],
     deprioritized: set[str],
     *,

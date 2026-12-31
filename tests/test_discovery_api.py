@@ -3,6 +3,8 @@ Never call real provider services or use production keys.
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,8 +13,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import discovery
-from main import app, get_db, require_jwt
-from models import Base, User
+from main import app, get_db, require_jwt, update_user_model, UpdateUserModelRequest
+from models import Base, User, UserModel
 
 
 @pytest.fixture
@@ -31,7 +33,7 @@ def api(monkeypatch):
 
     calls = []
 
-    async def fake(client, provider, api_key):
+    async def fake(client, provider, api_key, account_id=None):
         calls.append((provider, api_key))
         if api_key == "broken":
             raise discovery.DiscoveryError("Provider unavailable")
@@ -105,7 +107,7 @@ def test_manual_refresh_retains_previous_catalog(api, monkeypatch):
     assert client.post(TIER, json={"models": [ONE]}).status_code == 503
 
 
-def test_partial_failure_and_unsupported_provider(api):
+def test_partial_failure_and_other_providers(api):
     client, _ = api
     connect(client, "broken")
     connect(client, "sample", label="secondary")
@@ -115,7 +117,29 @@ def test_partial_failure_and_unsupported_provider(api):
     assert providers["nim"]["status"] == "partial"
     assert len(providers["nim"]["models"]) == 3
     assert providers["openrouter"]["status"] == "error"
-    assert providers["groq"]["status"] == "unsupported"
+    assert providers["groq"]["status"] == "fresh"
+
+
+def test_cloudflare_requires_account_and_resets_catalog_on_change(api, monkeypatch):
+    client, _ = api
+    path = "/users/a/keys"
+    body = {"provider": "cf", "api_key": "example"}
+    assert client.post(path, json=body).status_code == 400
+    assert client.post(path, json={**body, "account_id": "../other"}).status_code == 400
+    accounts = []
+
+    async def fake(client, provider, api_key, account_id):
+        accounts.append(account_id)
+        return []
+
+    monkeypatch.setattr(discovery, "discover_models", fake)
+    for account in ["a" * 32, "b" * 32]:
+        assert (
+            client.post(path, json={**body, "account_id": account}).status_code == 200
+        )
+        assert account not in client.get(path).text
+        assert client.get(DISCOVER).json()["providers"]["cf"]["status"] == "fresh"
+    assert accounts == ["a" * 32, "b" * 32]
 
 
 MODELS = "/users/a/models"
@@ -266,3 +290,41 @@ def test_concurrent_reads_share_one_fetch(monkeypatch):
     results = asyncio.run(run())
     assert len(calls) == 1
     assert all(result["nim"].status == "fresh" for result in results)
+
+
+def test_simultaneous_moves_append_to_distinct_positions(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'concurrent.db'}")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions.begin() as db:
+        db.add(User(id="owner", api_key="example"))
+        db.add_all(
+            [
+                UserModel(
+                    id=i,
+                    user_id="owner",
+                    model_entry=f"nim/test-{i}",
+                    is_custom=True,
+                    tier="low",
+                    priority=i,
+                )
+                for i in (1, 2)
+            ]
+        )
+    start = Barrier(2, timeout=10)
+
+    def move(model_id):
+        with sessions() as db:
+            start.wait()
+            return update_user_model(
+                UpdateUserModelRequest(tier="high"), model_id, "owner", db
+            )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert all(result["updated"] for result in pool.map(move, [1, 2]))
+        with sessions() as db:
+            moved = db.query(UserModel).filter_by(tier="high").all()
+            assert sorted(row.priority for row in moved) == [1, 2]
+    finally:
+        engine.dispose()

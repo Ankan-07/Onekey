@@ -6,7 +6,11 @@ Each model is identified by a canonical id of the form "<provider>/<model>"
 ``upstream_model_name`` is what we actually send to the provider's API.
 """
 
+import re
 from typing import Any, Dict, Sequence, Tuple
+
+# Label, encrypted token, and (for Cloudflare) an account-specific URL segment.
+Credential = tuple[str, str] | tuple[str, str, str | None]
 
 # Provider catalog — the single source of truth for provider metadata. Kept as
 # a per-provider dict (not just a URL) so it can be partially overridden per-user
@@ -44,6 +48,18 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
 # Convenience map provider -> base_url, derived from the catalog. Kept for the
 # router and existing callers.
 PROVIDER_BASE_URLS: Dict[str, str] = {p: m["base_url"] for p, m in PROVIDERS.items()}
+
+
+def provider_base_url(provider: str, account_id: str | None = None) -> str:
+    url = PROVIDER_BASE_URLS[provider]
+    if provider == "cf":
+        if not account_id or not re.fullmatch(r"[a-fA-F0-9]{32}", account_id):
+            raise ValueError(
+                "Save the Cloudflare key again with its 32-character account ID."
+            )
+        return url.format(account_id=account_id)
+    return url
+
 
 # The set of providers a user may register keys for.
 SUPPORTED_PROVIDERS = sorted(PROVIDERS.keys())

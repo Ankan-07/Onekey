@@ -47,6 +47,8 @@ Open `http://localhost:3000` and create an account.
 1. Sign in and open **Providers**.
 2. Choose a provider (e.g. Groq) and paste your upstream API key.
 3. Save. The key is encrypted before it reaches the database.
+4. Open **Models → Discover Models** and check the models you want. Check pricing before routing requests.
+5. Choose **Medium tier** and click **Add models**. In **My Models**, use the three-dot menu to move a selection to another tier. If you connect only OpenRouter, you can also leave the list empty to use its automatic free router.
 
 ## Step 4 — Copy your Onekey key
 

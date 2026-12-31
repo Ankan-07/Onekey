@@ -69,23 +69,23 @@ All models in the cascade were filtered out. Check:
 
 - Provider keys exist for providers in the tier
 - Models are not excluded in **Preferences**
-- Providers are not all in cooldown (wait 60s after heavy 429s)
+- Open **Models → Discover Models**, refresh and add an eligible model. Cooldowns change order but do not remove models.
 
 ### `502 all_providers_failed`
 
-Every upstream candidate failed. Inspect `failed_attempts` in the response:
+Every candidate failed. Expand **View failure details** in the Playground or inspect `error.failed_attempts` in the API response.
 
 | Status | Likely cause |
 | --- | --- |
 | 401 | Invalid upstream API key |
+| 404 or 410 | Missing or retired model. Refresh discovery and choose a replacement. |
 | 429 | Rate limited (provider enters cooldown) |
 | 5xx | Provider outage |
 | timeout | Model too slow or network issue |
 
 ### Wrong model capability
 
-Effort tiers are pseudo-models. Use `onekey-high` for the **best** free
-models, `onekey-low` for the **fastest**. Customize the cascade in **Models**.
+Inspect the selections in **My Models**. Tier names reflect your assignments. A catalog may lack chat metadata or list models unavailable to your account.
 
 ## Encryption & keys
 

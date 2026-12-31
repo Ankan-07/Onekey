@@ -34,7 +34,9 @@ flowchart TB
         ResponsesAdapter[responses_adapter.py]
         Router[router.py cascade]
         Crypto[crypto.py AES-GCM]
-        Registry[registry.py tiers]
+        Registry[registry.py personal cascade]
+        Discovery[discovery.py cache]
+        Lists[provider_catalogs.py]
     end
 
     subgraph storage [Storage]
@@ -61,6 +63,8 @@ flowchart TB
     Adapter --> Router
     Mgmt --> Crypto
     Mgmt --> DB
+    Mgmt --> Discovery --> Lists
+    Lists --> P3
     Router --> Registry
     Router --> Crypto
     Router --> DB
@@ -68,6 +72,33 @@ flowchart TB
     Router --> P2
     Router --> P3
 ```
+
+## Model discovery
+
+```mermaid
+flowchart TD
+  D[Discover Models] --> C{Fresh credential cache?}
+  C -->|Yes| List[Normalized catalog]
+  C -->|No or refresh| API[Provider list API]
+  API -->|Complete| List
+  API -->|Failure| Warn[Keep old data and report errors]
+  List --> Select[Check models and choose a tier]
+  Select --> Validate[Validate all IDs against fresh catalogs]
+  Validate --> DB[(user_models)]
+  DB --> Eligible[Filter by effort, keys, availability and exclusions]
+  Eligible --> Rank[Apply priorities, preferences and cooldowns]
+  Rank --> Try{Personal model succeeds?}
+  Try -->|Yes| Response[Return response]
+  Try -->|No or empty| F{OpenRouter eligible?}
+  F -->|Yes| Free[openrouter/free]
+  Free -->|Success| Response
+  Free -->|Failure| Failed[502 with attempt history]
+  F -->|No| Err[409 if no candidate, otherwise 502]
+```
+
+Model lists are fetched separately from inference. Each process caches up to 256 credential catalogs for 30 minutes. A cache key includes the user, provider and fingerprint of the encrypted key and account ID. A lock coalesces simultaneous requests. Key changes invalidate that provider locally and change the fingerprint for other processes.
+
+A complete catalog updates selection availability. A failed or partial fetch leaves the previous availability intact. An absent model stays in the user's tier and can become eligible again on refresh. Unknown availability does not block routing. PostgreSQL locks the user row during edits. SQLite reserves the writer with `BEGIN IMMEDIATE`. The gateway rechecks credentials after the external fetch and never holds the write lock while waiting for a provider.
 
 ## Request routing flow
 
@@ -116,7 +147,7 @@ sequenceDiagram
 
 ### Router (`router.py`)
 
-- Builds ordered candidate list from effort tier + user overrides
+- Builds ordered candidate list from effort tier and personal selections
 - Round-robin across multiple keys per provider
 - Deprioritizes providers in cooldown after HTTP 429
 - Returns first successful upstream response or aggregates failures
@@ -124,8 +155,8 @@ sequenceDiagram
 ### Registry (`registry.py`)
 
 - Provider catalog with OpenAI-compatible base URLs
-- Default `MODEL_TIERS` for low / medium / high
-- `effective_cascade()` merges registry with user model table and preferences
+- `effective_cascade()` orders personal selections and appends the eligible free fallback.
+- `router.py` preserves that final position after cooldown sorting.
 
 ### Crypto (`crypto.py`)
 
@@ -142,7 +173,7 @@ SQLAlchemy entities:
 | `User` | Dashboard user linked to Supabase ID |
 | `KeychainKey` | `ok-` inference keys (hashed) |
 | `ProviderKey` | Encrypted upstream credentials |
-| `UserModel` | Per-user model enable/priority overrides |
+| `UserModel` | One tier, priority, enabled state and availability per user and model |
 | `UserPreference` | Preferred/excluded providers and models |
 | `ProviderHealth` | Cooldown and status per provider |
 | `RequestLog` | Per-request analytics |
@@ -183,7 +214,7 @@ flowchart LR
 1. User submits plaintext key in dashboard.
 2. Gateway receives key over HTTPS on authenticated management route.
 3. `encrypt()` stores ciphertext in `ProviderKey.encrypted_key`.
-4. On inference, `decrypt()` runs in memory only for the upstream call.
+4. During discovery or inference, `decrypt()` runs in memory only for the upstream call.
 5. Plaintext is never returned to the client after initial storage.
 
 ## Deployment topology
@@ -203,7 +234,7 @@ flowchart LR
 
 ## Extension points
 
-- **Custom models:** `POST /users/{id}/models` adds entries to the user cascade
+- **Personal models** use `POST /users/{id}/models/tier` to save discovered selections
 - **Registry overrides:** `provider_catalog(overrides=...)` supports future per-user base URLs
 - **DATABASE_URL:** swap SQLite for PostgreSQL without schema changes
 

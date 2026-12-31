@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./.github/hero.svg" alt="Onekey — one key for every free AI model" width="720" />
+<img src="./.github/hero.svg" alt="Onekey — one key for your selected AI models" width="720" />
 
 <br />
 
@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  One unified key fronts twelve free-tier inference providers behind the OpenAI
+  One unified key fronts twelve inference providers behind the OpenAI
   Chat Completions and Anthropic Messages APIs — with effort-based routing,
   automatic failover, rate-limit cooldowns, encrypted key storage, and full
   usage analytics.
@@ -34,7 +34,7 @@
 
 ## Overview
 
-Modern apps want the generous free tiers from Gemini, Groq, Cerebras, Mistral,
+Onekey connects to Gemini, Groq, Cerebras, Mistral,
 DeepSeek, OpenRouter, Together, Cohere, NVIDIA NIM, SambaNova, Hugging Face, and
 Cloudflare Workers AI. In practice that means a different SDK and key for every
 provider, hand-rolled failover when one returns a `429`, and no shared view of
@@ -44,8 +44,7 @@ Onekey collapses all of that into one gateway. You send a single Onekey
 key and ask for an effort tier (`onekey-low`, `onekey-medium`,
 `onekey-high`) or a Claude pseudo-model (`claude-haiku-4-5`,
 `claude-sonnet-4-6`, `claude-opus-4-6`). The router builds an ordered cascade of
-real models, tries them in priority order, skips anything throttled or cooling
-down, and returns a clean response. OpenAI clients use `/v1/chat/completions`;
+your selected models, moving providers in cooldown to the end of the personal list. OpenAI clients use `/v1/chat/completions`;
 Claude Code uses `/v1/messages` — same routing underneath.
 
 > If your code already calls OpenAI or Claude, the only change is the **base URL**
@@ -57,31 +56,24 @@ Claude Code uses `/v1/messages` — same routing underneath.
   <img src="./.github/routing.svg" alt="A onekey-high request cascades through candidate models; a 429 fails over to the next until one returns 200 OK" width="760" />
 </div>
 
-A single `onekey-high` request flows through the gateway like this:
+1. Open **Providers**, save a key and go to **Models → Discover Models**.
+2. Search the connected catalogs, check the models you want and add them to a tier. The initial filter includes free models and those with unknown pricing. Paid and unpriced models may incur charges.
+3. In **My Models**, use the arrows to change priority or **⋯ → Move to different tier** to move a model. Each model belongs to one tier per user.
+4. Requests start at the requested tier and include lower tiers. Preferences can move a provider forward across tiers. Cooldowns defer throttled providers. Disabled, excluded, disconnected and confirmed unavailable models are skipped.
+5. If OpenRouter is connected and eligible, Onekey tries `openrouter/free` last, including when your personal list is empty. A response that has already begun streaming cannot switch providers.
+6. If all attempts fail, expand **View failure details** in the Playground or inspect `error.failed_attempts` in the API response.
 
-1. The router expands the requested tier into an ordered cascade of model
-   entries, highest priority first — honoring your enabled models, excluded
-   models, and preferred providers.
-2. It walks the cascade. Any model whose provider is in a cooldown window, is
-   excluded, or has no key is skipped.
-3. The first model that returns a successful completion wins. Its response is
-   normalized to the OpenAI schema and returned to the caller.
-4. If a model returns a `429`, its provider is parked in a cooldown window and
-   the router continues to the next candidate.
-5. The attempt, serving model and provider, token usage, latency, and status are
-   written to the request log that powers the dashboard.
-
-**One request in, automatic failover across providers, one clean response out.**
+See the [discovery and routing diagram](docs/architecture.md#model-discovery) and [management endpoints](docs/api-reference.md#models).
 
 ## Highlights
 
 | Capability | What it does |
 | :-- | :-- |
-| **Effort-based routing** | Request `low`, `medium`, or `high` (fast, balanced, best). The router cascades through free models until one answers. |
-| **Automatic failover** | A `429` or upstream outage transparently rolls to the next model, so the request still completes. |
-| **Rate-limit cooldowns** | A just-throttled provider is parked in a cooldown window and skipped until it recovers. |
+| **Effort-based routing** | Request `low`, `medium`, or `high` (fast, balanced, best). The router uses your personal model list. |
+| **Automatic failover** | A `429` or upstream outage triggers an attempt on the next eligible candidate. |
+| **Rate-limit cooldowns** | A just-throttled provider moves behind other personal candidates for 60 seconds. |
 | **Encrypted at rest** | Every upstream provider key is sealed with AES-256-GCM before it touches the database. |
-| **Bring your own models** | Pin any model id a connected provider supports into a tier, then reorder its priority. |
+| **Bring your own models** | Choose models from connected providers and set their tier and priority. |
 | **Usage analytics** | Per-model and per-provider request counts, token totals, success rate, latency, and daily volume. |
 | **Unified Onekey key** | One revealable `ok-` key fronts everything and rotates without touching upstream credentials. |
 | **OpenAI-compatible** | Drop-in `/v1/chat/completions`, `/v1/responses`, and `/v1/models` for OpenAI SDKs, Codex CLI, Cursor, OpenCode, etc. |
@@ -119,6 +111,8 @@ uvicorn main:app --reload
 ```
 
 The gateway listens on `http://localhost:8000`. `MASTER_SECRET` must stay stable once set — it decrypts the provider keys already in the database. For production persistence, set `DATABASE_URL` to PostgreSQL — see [Installation → Database](docs/installation.md#database).
+
+For an existing PostgreSQL deployment, apply the [personal registry](supabase/migrations/20261231210931_personal_model_registry.sql) and [Cloudflare account](supabase/migrations/20261231213212_cloudflare_account_id.sql) migrations in order, once each. Back up first. The first migration keeps one row per model, preferring explicit selections, enabled rows, then lower priority numbers. Legacy overrides do not become selections. Existing Cloudflare keys without an account ID must be saved again. A fresh database gets the current tables on startup.
 
 ### 2 · Frontend
 
@@ -198,15 +192,13 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## Effort tiers
 
-Each tier is an ordered cascade of real models. Reorder, disable, or extend any of them from the dashboard.
+| Requested model | Eligible personal tiers |
+| --- | --- |
+| `onekey-high` | High → Medium → Low |
+| `onekey-medium` | Medium → Low |
+| `onekey-low` | Low |
 
-| Tier | Pseudo-model | Profile | Example models in the cascade |
-| :-- | :-- | :-- | :-- |
-| **Fast** | `onekey-low` | Smallest, fastest free models | `gemini-2.0-flash`, `nim/meta/llama-3.1-8b-instruct` |
-| **Balanced** | `onekey-medium` | Everyday chat and agents | `groq/llama-3.3-70b-versatile`, `mistral-small-latest` |
-| **Best** | `onekey-high` | Strongest free models | `gemini-2.5-pro`, `deepseek/deepseek-r1` |
-
-> All tiers use **free-tier** upstream models only — tiers pick speed vs. capability, not price.
+Tier names describe your routing choices. The gateway does not infer quality, cost or latency from a tier.
 
 ## Supported providers
 
@@ -217,7 +209,7 @@ Each tier is an ordered cascade of real models. Reorder, disable, or extend any 
 | Cerebras | `api.cerebras.ai` | Wafer-scale speed |
 | Mistral | `api.mistral.ai` | European frontier models |
 | DeepSeek | `api.deepseek.com` | Reasoning models |
-| OpenRouter | `openrouter.ai` | Meta-gateway to community free models |
+| OpenRouter | `openrouter.ai` | Free and paid models, automatic free fallback |
 | Together | `api.together.xyz` | Open-source hosting |
 | Cohere | `api.cohere.ai` | Command models |
 | NVIDIA NIM | `integrate.api.nvidia.com` | NVIDIA-hosted open models |
@@ -234,7 +226,7 @@ Every provider is OpenAI-compatible upstream, so the gateway forwards a normaliz
 | **Frontend** | Next.js 14 (App Router), React 18, TypeScript, Tailwind CSS, SWR, Recharts | Marketing landing page, authentication, and the management dashboard. |
 | **Auth** | Supabase (email + password) | Issues the JWT used to authorize management endpoints. |
 | **Gateway** | FastAPI, httpx | OpenAI-compatible proxy, routing, failover, cooldowns, and logging. |
-| **Storage** | SQLAlchemy (SQLite locally, PostgreSQL in production) | Users, Onekey keys, encrypted provider keys, model overrides, preferences, health, request logs. |
+| **Storage** | SQLAlchemy (SQLite locally, PostgreSQL in production) | Users, Onekey keys, encrypted provider keys, personal models, preferences, health, request logs. |
 | **Crypto** | `cryptography` (AES-256-GCM) | Authenticated encryption of provider keys at rest. |
 
 The frontend talks to the gateway over HTTP. Management calls carry the Supabase JWT; inference calls carry the Onekey `ok-` key as a bearer token, exactly as an OpenAI client would.
@@ -275,7 +267,11 @@ Management endpoints are authorized with the Supabase JWT. Gateway endpoints are
 | `PUT` `DELETE` | `/onekey-keys/{key_id}` | JWT | Update or revoke a specific Onekey key. |
 | `GET` `POST` | `/users/{user_id}/keys` | JWT | Manage encrypted provider keys. |
 | `DELETE` | `/users/{user_id}/keys/{key_id}` | JWT | Delete a specific encrypted provider key. |
-| `GET` `PUT` `POST` `DELETE` | `/users/{user_id}/models` | JWT | Enable, prioritize, and extend models. |
+| `GET` | `/users/{user_id}/models/discover` | JWT | Read connected catalogs. |
+| `POST` | `/users/{user_id}/models/refresh` | JWT | Refresh connected catalogs. |
+| `GET` `POST` | `/users/{user_id}/models` | JWT | List selections or add one. |
+| `POST` | `/users/{user_id}/models/tier` | JWT | Add a batch to a tier. |
+| `PUT` `DELETE` | `/users/{user_id}/models/{model_id}` | JWT | Move, reorder, toggle or remove a selection. |
 | `GET` `PUT` | `/users/{user_id}/preferences` | JWT | Preferred and excluded providers and models. |
 | `GET` | `/users/{user_id}/providers/health` | JWT | Per-provider status, cooldowns, and request counts. |
 | `GET` | `/users/{user_id}/usage` | JWT | Aggregate usage and breakdowns. |
@@ -326,7 +322,9 @@ onekey/
 ├─ responses_adapter.py  Responses ↔ OpenAI translation for /v1/responses
 ├─ env_loader.py         Loads .env.local / .env before other modules read env
 ├─ router.py             Request routing, cascade, and failover
-├─ registry.py           Provider catalog and model tiers
+├─ registry.py           Provider URLs and personal routing rules
+├─ discovery.py          Catalog normalization and cache
+├─ provider_catalogs.py  Provider-specific requests, pagination and filters
 ├─ crypto.py             AES-256-GCM provider-key encryption
 ├─ models.py             SQLAlchemy models and DB engine (Postgres or SQLite)
 └─ middleware.ts         Supabase session refresh for Next.js

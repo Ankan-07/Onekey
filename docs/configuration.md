@@ -92,29 +92,21 @@ Configured via management API, not environment:
 | Setting | Endpoint | Description |
 | --- | --- | --- |
 | Provider keys | `POST /users/{id}/keys` | Encrypted upstream credentials |
-| Model overrides | `PUT /users/{id}/models/{model_id}` | Enable, priority, custom models |
+| Personal models | `PUT /users/{id}/models/{model_id}` | Enable, priority, tier |
 | Preferences | `PUT /users/{id}/preferences` | Preferred/excluded providers and models |
 | Onekey key rate limit | `PUT /onekey-keys/{key_id}` | Requests per minute per `ok-` key |
 
 ## Effort tiers
 
-All tiers route **free-tier** models only. They trade speed for capability —
-not price.
+Select models from **Models → Discover Models**. Each model belongs to one tier. The default filter shows free and unpriced entries. Unknown pricing can incur charges. Explicitly choose **Paid only** or **All prices** to browse paid entries.
 
-Pseudo-models for `/v1/chat/completions`:
+| Gateway model | Claude alias | Eligible tiers |
+| --- | --- | --- |
+| `onekey-high` | `claude-opus-4-6` | High, medium, low |
+| `onekey-medium` | `claude-sonnet-4-6` | Medium, low |
+| `onekey-low` | `claude-haiku-4-5` | Low |
 
-- `onekey-low` — **fast**
-- `onekey-medium` — **balanced**
-- `onekey-high` — **best**
-
-Claude pseudo-models for `/v1/messages` (same cascades):
-
-- `claude-haiku-4-5` → fast
-- `claude-sonnet-4-6` → balanced
-- `claude-opus-4-6` → best
-
-Tier cascades are defined in `registry.py` (`MODEL_TIERS`) and merged with
-per-user overrides at request time.
+Provider preferences can reorder candidates across tiers. Eligible OpenRouter accounts use `openrouter/free` last. Excluding OpenRouter disables this automatic fallback.
 
 ## Supported providers
 

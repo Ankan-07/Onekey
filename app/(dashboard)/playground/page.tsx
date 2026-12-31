@@ -611,7 +611,8 @@ export default function PlaygroundPage() {
               </p>
 
               <div className="space-y-2 pt-1">
-                {PROVIDER_SLUGS.map((slug) => {
+                {!connectedProviders.length && <p className="text-sm text-muted-soft">No connected providers.</p>}
+                {connectedProviders.map((slug) => {
                   const isConnected = connectedProviders.includes(slug);
                   const isExcluded = excludedProviders.includes(slug);
 
@@ -636,6 +637,7 @@ export default function PlaygroundPage() {
                       </div>
 
                       <Switch
+                        aria-label={"Enable " + providerLabel(slug)}
                         checked={!isExcluded}
                         disabled={!isConnected || togglingProvider === slug}
                         onCheckedChange={() => handleToggleKillSwitch(slug)}

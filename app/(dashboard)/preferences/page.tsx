@@ -36,16 +36,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { GripVertical, X, Plus, Search, SlidersHorizontal, Save } from "lucide-react";
 import { toast } from "sonner";
 
-const AVAILABLE_PROVIDERS = [
-  "gemini",
-  "groq",
-  "cerebras",
-  "mistral",
-  "deepseek",
-  "openrouter",
-  "together",
-  "cohere",
-];
+import { PROVIDER_SLUGS } from "@/lib/catalog";
 
 export default function PreferencesPage() {
   const { userId, ready } = useAuth();
@@ -132,16 +123,7 @@ export default function PreferencesPage() {
   };
 
   // Filtered connectable models for exclusion search
-  const rawModels = modelsData?.models;
-  const modelsList: UserModel[] = Array.isArray(rawModels)
-    ? rawModels
-    : rawModels
-    ? Object.values(rawModels).reduce<UserModel[]>(
-        (acc, val) => acc.concat(val as UserModel[]),
-        []
-      )
-    : [];
-
+  const modelsList: UserModel[] = Object.values(modelsData?.models ?? {}).flat();
   const availableModels = Array.from(
     new Set(
       modelsList
@@ -210,7 +192,7 @@ export default function PreferencesPage() {
             <div className="pt-3 border-t border-hairline/10">
               <span className="text-xs text-muted-soft font-medium">Add to priority:</span>
               <div className="flex flex-wrap gap-1.5 mt-2">
-                {AVAILABLE_PROVIDERS.filter((p) => !preferred.includes(p)).map((p) => (
+                {PROVIDER_SLUGS.filter((p) => !preferred.includes(p)).map((p) => (
                   <Button
                     key={p}
                     variant="outline"
@@ -236,7 +218,7 @@ export default function PreferencesPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="flex flex-wrap gap-2">
-              {AVAILABLE_PROVIDERS.map((p) => {
+              {PROVIDER_SLUGS.map((p) => {
                 const isExcluded = excluded.includes(p);
                 return (
                   <button
