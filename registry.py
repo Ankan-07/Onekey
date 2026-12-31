@@ -6,7 +6,7 @@ Each model is identified by a canonical id of the form "<provider>/<model>"
 ``upstream_model_name`` is what we actually send to the provider's API.
 """
 
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Sequence, Tuple
 
 # Provider catalog — the single source of truth for provider metadata. Kept as
 # a per-provider dict (not just a URL) so it can be partially overridden per-user
@@ -70,47 +70,7 @@ def provider_catalog(overrides=None):
     return out
 
 
-# Effort tier -> ordered list of model entries to try.
-
-# Each entry is "<provider>" implicit by prefix:
-#   - "gemini-2.0-flash"            -> provider gemini,  model "gemini-2.0-flash"
-#   - "groq/llama-3.1-8b-instant"   -> provider groq,    model "llama-3.1-8b-instant"
-#   - "mistral-small-latest"        -> provider mistral, model "mistral-small-latest"
-MODEL_TIERS: Dict[str, List[str]] = {
-    "low": [
-        "gemini-2.0-flash",
-        "groq/llama-3.1-8b-instant",
-        "cerebras/llama3.1-8b",
-        "nim/meta/llama-3.1-8b-instruct",
-        "sambanova/Meta-Llama-3.1-8B-Instruct",
-        "openrouter/nvidia/llama-nemotron-nano-9b-v2:free",
-        "openrouter/google/gemma-4-26b-a4b:free",
-        "openrouter/openai/gpt-oss-20b:free",
-    ],
-    "medium": [
-        "gemini-2.0-flash",
-        "groq/llama-3.3-70b-versatile",
-        "mistral-small-latest",
-        "nim/meta/llama-3.3-70b-instruct",
-        "sambanova/Meta-Llama-3.3-70B-Instruct",
-        "openrouter/google/gemma-4-31b:free",
-        "openrouter/nvidia/nemotron-3-super:free",
-        "openrouter/openai/gpt-oss-120b:free",
-    ],
-    "high": [
-        "gemini-2.5-pro",
-        "deepseek/deepseek-v4-pro",
-        "groq/llama-3.3-70b-versatile",
-        "nim/nvidia/llama-3.1-nemotron-70b-instruct",
-        "openrouter/nvidia/nemotron-3-ultra:free",
-        "openrouter/poolside/laguna-m.1:free",
-        "openrouter/tngtech/deepseek-r1t2-chimera:free",
-    ],
-}
-
-# Capability order, highest first. A request for a given effort cascades down
-# through this list: high -> medium -> low.
-_TIER_ORDER: List[str] = ["high", "medium", "low"]
+TIER_ORDER = ("high", "medium", "low")
 
 # Map a model entry's leading token to its provider when there's no "/" prefix.
 # These are the "bare" model name prefixes that imply a provider.
@@ -144,147 +104,45 @@ def parse_model(entry: str) -> Tuple[str, str]:
     return provider, entry
 
 
-def models_for_effort(effort: str) -> List[str]:
-    if effort not in MODEL_TIERS:
-        raise ValueError(
-            f"Unknown effort {effort!r}; expected one of {sorted(MODEL_TIERS)}"
-        )
-    return MODEL_TIERS[effort]
-
-
-def cascade_models(effort: str) -> List[str]:
-    """Flattened, ordered model list starting at ``effort`` and cascading down.
-
-    A "high" request yields high -> medium -> low; "medium" yields medium ->
-    low; "low" yields just low. Duplicate entries that appear in more than one
-    tier (e.g. a model shared by high and medium) are kept only at their first,
-    highest-priority occurrence so we never call the same model twice.
-    """
-    if effort not in MODEL_TIERS:
-        raise ValueError(
-            f"Unknown effort {effort!r}; expected one of {sorted(MODEL_TIERS)}"
-        )
-    start = _TIER_ORDER.index(effort)
-    seen: set[str] = set()
-    ordered: List[str] = []
-    for tier in _TIER_ORDER[start:]:
-        for entry in MODEL_TIERS[tier]:
-            if entry not in seen:
-                seen.add(entry)
-                ordered.append(entry)
-    return ordered
-
-
-def all_models() -> List[Dict[str, str]]:
-    """The full global registry as a flat list of {model_entry, provider, tier}."""
-    out: List[Dict[str, str]] = []
-    for tier in _TIER_ORDER:
-        for entry in MODEL_TIERS[tier]:
-            out.append(
-                {"model_entry": entry, "provider": parse_model(entry)[0], "tier": tier}
-            )
-    return out
-
-
-def models_by_tier() -> Dict[str, List[Dict[str, str]]]:
-    """The global registry grouped by tier, each entry resolved to its provider."""
-    grouped: Dict[str, List[Dict[str, str]]] = {}
-    for tier in _TIER_ORDER:
-        grouped[tier] = [
-            {
-                "model_entry": entry,
-                "provider": parse_model(entry)[0],
-                "upstream_model": parse_model(entry)[1],
-            }
-            for entry in MODEL_TIERS[tier]
-        ]
-    return grouped
-
-
-def build_effective_table(
-    overrides: Dict[Tuple[str, str], Dict[str, Any]],
-    customs: Sequence[Dict[str, Any]],
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Merge a user's overrides + custom models onto the registry defaults.
-
-    ``overrides`` maps ``(model_entry, tier) -> {"enabled": bool, "priority": int}``
-    for registry models the user has tweaked. ``customs`` is a list of
-    ``{"model_entry", "tier", "enabled", "priority"}`` dicts the user added.
-
-    Returns ``{tier: [entry, ...]}`` where each entry is a dict with model_entry,
-    provider, tier, enabled, priority, is_custom — sorted by priority within tier.
-    """
-    table: Dict[str, List[Dict[str, Any]]] = {tier: [] for tier in _TIER_ORDER}
-
-    for tier in _TIER_ORDER:
-        for idx, entry in enumerate(MODEL_TIERS[tier]):
-            ov = overrides.get((entry, tier), {})
-            table[tier].append(
-                {
-                    "model_entry": entry,
-                    "provider": parse_model(entry)[0],
-                    "tier": tier,
-                    "enabled": ov.get("enabled", True),
-                    "priority": ov.get("priority", idx),
-                    "is_custom": False,
-                }
-            )
-
-    for c in customs:
-        tier = c["tier"]
-        if tier not in table:
-            continue
-        table[tier].append(
-            {
-                "model_entry": c["model_entry"],
-                "provider": parse_model(c["model_entry"])[0],
-                "tier": tier,
-                "enabled": c.get("enabled", True),
-                "priority": c.get("priority", 1000),
-                "is_custom": True,
-            }
-        )
-
-    for tier in table:
-        table[tier].sort(key=lambda m: (m["priority"], m["model_entry"]))
-    return table
-
-
 def effective_cascade(
-    table: Dict[str, List[Dict[str, Any]]],
+    selections: Sequence[dict],
     effort: str,
-    excluded_models: Optional[Set[str]] = None,
-    excluded_providers: Optional[Set[str]] = None,
+    connected: set[str],
+    *,
+    excluded_models: Sequence[str] = (),
+    excluded_providers: Sequence[str] = (),
     preferred_providers: Sequence[str] = (),
-) -> List[str]:
-    """Ordered, deduped model_entry list for a request, honoring preferences.
-
-    Cascades from ``effort`` down through lower tiers (like :func:`cascade_models`),
-    dropping disabled, excluded-model, and excluded-provider entries. Models served
-    by ``preferred_providers`` are then floated to the front (stable, in the given
-    provider order).
-    """
-    if effort not in MODEL_TIERS:
+) -> list[str]:
+    """Cascade down from the requested tier using only personal selections."""
+    if effort not in TIER_ORDER:
         raise ValueError(f"Unknown effort {effort!r}")
-    excluded_models = excluded_models or set()
-    excluded_providers = excluded_providers or set()
 
-    start = _TIER_ORDER.index(effort)
-    seen: Set[str] = set()
-    ordered: List[str] = []
-    for tier in _TIER_ORDER[start:]:
-        for m in table[tier]:
-            entry = m["model_entry"]
-            if not m["enabled"] or entry in seen:
-                continue
-            if entry in excluded_models or m["provider"] in excluded_providers:
-                continue
-            seen.add(entry)
-            ordered.append(entry)
+    tiers = TIER_ORDER[TIER_ORDER.index(effort) :]
+    allowed = connected.difference(excluded_providers)
+    by_tier = {tier: [] for tier in tiers}
+    for selection in selections:
+        tier = selection["tier"]
+        if tier not in by_tier or not selection["enabled"]:
+            continue
+        # Unknown availability is common after key rotation or before discovery.
+        if selection["available"] is False:
+            continue
+        entry = selection["model_entry"]
+        provider, model = parse_model(entry)
+        if provider not in allowed or entry in excluded_models:
+            continue
+        by_tier[tier].append((selection["priority"], entry))
 
+    ordered = []
+    seen = set()
+    for tier in tiers:
+        for _, entry in sorted(by_tier[tier], key=lambda item: item[0]):
+            if entry not in seen:
+                ordered.append(entry)
+                seen.add(entry)
+
+    # Preserve the existing global provider preference, stable within each rank.
     if preferred_providers:
         rank = {p: i for i, p in enumerate(preferred_providers)}
-        # Stable sort keeps cascade order within each preference rank; unlisted
-        # providers sort after all preferred ones.
-        ordered.sort(key=lambda e: rank.get(parse_model(e)[0], len(rank)))
+        ordered.sort(key=lambda entry: rank.get(parse_model(entry)[0], len(rank)))
     return ordered

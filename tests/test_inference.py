@@ -11,7 +11,7 @@ os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 
 from fastapi.testclient import TestClient
 from main import app
-from models import Base, OneKey, ProviderKey, User, engine
+from models import Base, OneKey, ProviderKey, User, UserModel, UserPreference, SessionLocal, engine
 from router import RouteResult, Attempt
 from crypto import encrypt, hash_token
 
@@ -57,6 +57,32 @@ def _add_provider_key(user_id: str, provider: str = "groq"):
     db.close()
 
 
+def _select_models(user_id):
+    with SessionLocal.begin() as db:
+        for name, flags in (
+            ("chosen", {}),
+            ("old", {"available": False}),
+            ("off", {"enabled": False}),
+            ("excluded", {}),
+            ("legacy-override", {"is_custom": False}),
+        ):
+            db.add(UserModel(
+                user_id=user_id, model_entry=f"groq/{name}", tier="low",
+                is_custom=flags.get("is_custom", True), enabled=flags.get("enabled", True),
+                available=flags.get("available"),
+            ))
+        db.add(UserPreference(user_id=user_id, excluded_models=["groq/excluded"]))
+
+
+def test_authenticated_catalog_and_routing_share_selection_rules():
+    token, uid = _create_user_and_key()
+    _add_provider_key(uid)
+    _select_models(uid)
+    response = client.get("/v1/models", headers={"Authorization": f"Bearer {token}"})
+    assert [m["id"] for m in response.json()["data"] if m["owned_by"] == "groq"] == ["groq/chosen"]
+    assert all(not entries for entries in client.get("/models").json()["tiers"].values())
+
+
 def test_inference_no_auth_returns_401():
     r1 = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
     assert r1.status_code == 401
@@ -86,6 +112,7 @@ def test_inference_no_provider_keys_returns_400():
 def test_chat_completions_non_streaming_success():
     token, user_id = _create_user_and_key()
     _add_provider_key(user_id, "groq")
+    _select_models(user_id)
 
     fake_result = RouteResult(
         data={
@@ -109,11 +136,13 @@ def test_chat_completions_non_streaming_success():
         )
         assert r.status_code == 200
         assert r.json()["choices"][0]["message"]["content"] == "Hello!"
+        assert mock_route.await_args.kwargs["models"] == ["groq/chosen"]
 
 
 def test_responses_endpoint_success():
     token, user_id = _create_user_and_key()
     _add_provider_key(user_id, "groq")
+    _select_models(user_id)
 
     fake_result = RouteResult(
         data={
@@ -138,11 +167,13 @@ def test_responses_endpoint_success():
         assert r.status_code == 200
         body = r.json()
         assert "output" in body
+        assert mock_route.await_args.kwargs["models"] == ["groq/chosen"]
 
 
 def test_messages_endpoint_success():
     token, user_id = _create_user_and_key()
     _add_provider_key(user_id, "groq")
+    _select_models(user_id)
 
     fake_result = RouteResult(
         data={
@@ -168,6 +199,7 @@ def test_messages_endpoint_success():
         body = r.json()
         assert body["type"] == "message"
         assert body["id"].startswith("msg_")
+        assert mock_route.await_args.kwargs["models"] == ["groq/chosen"]
 
 
 def test_count_tokens_endpoint():

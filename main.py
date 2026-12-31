@@ -47,9 +47,8 @@ from models import (
 )
 from registry import (
     SUPPORTED_PROVIDERS,
-    build_effective_table,
+    TIER_ORDER,
     effective_cascade,
-    models_by_tier,
     parse_model,
     provider_catalog,
 )
@@ -1343,8 +1342,8 @@ def get_user_recent_usage(
 
 @app.get("/models")
 def list_models():
-    """Public global registry grouped by effort tier."""
-    return {"tiers": models_by_tier()}
+    """Expose the public tier shape without revealing anyone's selections."""
+    return {"tiers": {tier: [] for tier in TIER_ORDER}}
 
 
 @app.get("/providers")
@@ -1392,42 +1391,17 @@ def list_v1_models(
     ]
 
     user_id = key.user_id
-    configured_keys = _load_provider_keys(db, user_id)
-    configured_providers = set(configured_keys.keys())
-
-    if configured_providers:
-        overrides, customs = _load_overrides_customs(db, user_id)
-        eff_table = build_effective_table(overrides, customs)
-
-        pref = (
-            db.query(UserPreference).filter(UserPreference.user_id == user_id).first()
+    connected = set(_load_provider_keys(db, user_id))
+    # High includes every lower tier, with duplicates and exclusions resolved.
+    for entry in _routing_models(db, user_id, "high", connected):
+        data.append(
+            {
+                "id": entry,
+                "object": "model",
+                "created": now,
+                "owned_by": parse_model(entry)[0],
+            }
         )
-        pref_providers = pref.preferred_providers if pref else []
-        excl_providers = set(pref.excluded_providers) if pref else set()
-        excl_models = set(pref.excluded_models) if pref else set()
-
-        added_entries = set()
-        for tier in ["high", "medium", "low"]:
-            tier_models = effective_cascade(
-                eff_table,
-                tier,
-                excluded_models=excl_models,
-                excluded_providers=excl_providers,
-                preferred_providers=pref_providers,
-            )
-            for entry in tier_models:
-                if entry not in added_entries:
-                    provider = parse_model(entry)[0]
-                    if provider in configured_providers:
-                        added_entries.add(entry)
-                        data.append(
-                            {
-                                "id": entry,
-                                "object": "model",
-                                "created": now,
-                                "owned_by": provider,
-                            }
-                        )
 
     return {"object": "list", "data": data}
 
@@ -1580,29 +1554,29 @@ async def _stream_chat(
     )
 
 
-def _load_overrides_customs(
-    db: Session, user_id: str
-) -> Tuple[Dict[Tuple[str, str], Dict[str, Any]], List[Dict[str, Any]]]:
-    """Load per-user UserModel overrides and custom models."""
-    rows = db.query(UserModel).filter(UserModel.user_id == user_id).all()
-    overrides: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    customs: List[Dict[str, Any]] = []
-    for r in rows:
-        if r.is_custom:
-            customs.append(
-                {
-                    "model_entry": r.model_entry,
-                    "tier": r.tier,
-                    "enabled": r.enabled,
-                    "priority": r.priority,
-                }
-            )
-        else:
-            overrides[(r.model_entry, r.tier)] = {
-                "enabled": r.enabled,
-                "priority": r.priority,
-            }
-    return overrides, customs
+def _routing_models(
+    db: Session, user_id: str, effort: str, connected: set[str]
+) -> list[str]:
+    """Use the same personal registry for every supported inference protocol."""
+    selections = [
+        {
+            "model_entry": row.model_entry,
+            "tier": row.tier,
+            "enabled": row.enabled,
+            "priority": row.priority,
+            "available": row.available,
+        }
+        for row in _selections(db, user_id)
+    ]
+    pref = db.query(UserPreference).filter_by(user_id=user_id).first()
+    return effective_cascade(
+        selections,
+        effort,
+        connected,
+        excluded_models=pref.excluded_models if pref else (),
+        excluded_providers=pref.excluded_providers if pref else (),
+        preferred_providers=pref.preferred_providers if pref else (),
+    )
 
 
 async def _execute_chat_completion(
@@ -1634,21 +1608,7 @@ async def _execute_chat_completion(
             detail=f"No provider keys configured for user '{user.id}'. Add at least one provider key first.",
         )
 
-    overrides, customs = _load_overrides_customs(db, user.id)
-    eff_table = build_effective_table(overrides, customs)
-
-    pref = db.query(UserPreference).filter(UserPreference.user_id == user.id).first()
-    pref_providers = pref.preferred_providers if pref else []
-    excl_providers = set(pref.excluded_providers) if pref else set()
-    excl_models = set(pref.excluded_models) if pref else set()
-
-    models = effective_cascade(
-        eff_table,
-        effort,
-        excluded_models=excl_models,
-        excluded_providers=excl_providers,
-        preferred_providers=pref_providers,
-    )
+    models = _routing_models(db, user.id, effort, set(provider_keys))
 
     deprioritized = _cooling_down_providers(db, user.id)
     started = time.perf_counter()
@@ -1800,21 +1760,7 @@ async def create_anthropic_message(
     effort = anthropic_adapter.resolve_effort(raw_body)
     forward_body = anthropic_adapter.anthropic_to_openai_body(raw_body)
 
-    overrides, customs = _load_overrides_customs(db, user.id)
-    eff_table = build_effective_table(overrides, customs)
-
-    pref = db.query(UserPreference).filter(UserPreference.user_id == user.id).first()
-    pref_providers = pref.preferred_providers if pref else []
-    excl_providers = set(pref.excluded_providers) if pref else set()
-    excl_models = set(pref.excluded_models) if pref else set()
-
-    models = effective_cascade(
-        eff_table,
-        effort,
-        excluded_models=excl_models,
-        excluded_providers=excl_providers,
-        preferred_providers=pref_providers,
-    )
+    models = _routing_models(db, user.id, effort, set(provider_keys))
 
     deprioritized = _cooling_down_providers(db, user.id)
     started = time.perf_counter()

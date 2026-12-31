@@ -222,16 +222,26 @@ def test_refresh_tracks_availability_without_removing_selections(api, monkeypatc
     assert selected()["available"] is None and not selected()["provider_connected"]
 
 
-def test_custom_models_are_compatible_with_existing_router(api):
-    from main import _load_overrides_customs
-    from registry import build_effective_table
+def test_personal_routing_after_move_disable_and_disconnect(api):
+    from main import _routing_models
 
     client, _ = api
-    connect(client)
-    client.post(TIER, json={"models": [ONE]})
-    for db in app.dependency_overrides[get_db]():
-        table = build_effective_table(*_load_overrides_customs(db, "a"))
-        assert any(row["model_entry"] == "nim/vendor/one" for row in table["medium"])
+    key = connect(client)
+    response = client.post(TIER, json={"models": [ONE]})
+    url = MODELS + "/" + response.json()["models"][0]["id"]
+
+    def candidates(effort, connected):
+        for db in app.dependency_overrides[get_db]():
+            return _routing_models(db, "a", effort, connected)
+
+    assert candidates("medium", {"nim"}) == ["nim/vendor/one"]
+    assert client.put(url, json={"tier": "high"}).status_code == 200
+    assert candidates("medium", {"nim"}) == []
+    assert candidates("high", {"nim"}) == ["nim/vendor/one"]
+    assert client.put(url, json={"enabled": False}).status_code == 200
+    assert candidates("high", {"nim"}) == []
+    assert client.delete(f"/users/a/keys/{key}").status_code == 200
+    assert candidates("high", set()) == []
 
 
 def test_concurrent_reads_share_one_fetch(monkeypatch):
