@@ -70,6 +70,17 @@ class TestTableExists:
 # ---------------------------------------------------------------------------
 
 class TestUserModel:
+    def test_selection_is_unique_per_user_across_tiers(self, session):
+        from sqlalchemy.exc import IntegrityError
+
+        for uid in ("selection-a", "selection-b"):
+            session.add(User(id=uid, api_key=uid))
+            session.add(models.UserModel(user_id=uid, model_entry="nim/test", tier="low"))
+        session.flush()
+        session.add(models.UserModel(user_id="selection-a", model_entry="nim/test", tier="high"))
+        with pytest.raises(IntegrityError):
+            session.flush()
+
     def test_create_and_read_user(self, session):
         user = User(id="user-001", api_key="ak-test-001")
         session.add(user)

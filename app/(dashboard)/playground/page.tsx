@@ -70,6 +70,36 @@ interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   routing?: RoutingMetadata;
+  failures?: string[];
+}
+
+// Provider bodies may contain credentials, user IDs or truncated JSON. Only
+// display known diagnoses, never the raw upstream response.
+function failureDetails(attempts: unknown): string[] {
+  if (!Array.isArray(attempts)) return [];
+  const details = new Set<string>();
+  for (const attempt of attempts) {
+    if (!attempt || typeof attempt.model !== "string") continue;
+    const provider = PROVIDER_SLUGS.includes(attempt.provider) ? attempt.provider : "unknown";
+    const model = /^[\w.~:/-]{1,160}$/.test(attempt.model) && !/(sk-|nvapi-|ok-)/i.test(attempt.model)
+      ? attempt.model.replace(provider + "/", "") : "model";
+    const status = Number(attempt.status);
+    const reason = typeof attempt.error === "string" ? attempt.error : "";
+    let diagnosis = "Provider request failed";
+    if (status === 410 || /end of life|decommissioned/i.test(reason)) diagnosis = "Model retired";
+    else if (/unavailable for free/i.test(reason)) diagnosis = "Free version unavailable";
+    else if (/not a valid model|invalid model/i.test(reason)) diagnosis = "Invalid model ID";
+    else if (status === 404) diagnosis = "Model or endpoint unavailable";
+    else if (status === 401) diagnosis = "Provider rejected the API key";
+    else if (status === 403) diagnosis = "Access denied";
+    else if (status === 429) diagnosis = "Rate limit or quota exceeded";
+    else if (status === 400 || status === 422) diagnosis = "Provider rejected the request";
+    else if (!status) diagnosis = "Could not reach provider";
+    else if (status >= 500) diagnosis = "Provider service error";
+    const code = Number.isInteger(status) && status >= 400 && status < 600 ? status : "Network";
+    details.add(`${providerLabel(provider)} · ${model} · ${code} — ${diagnosis}`);
+  }
+  return Array.from(details);
 }
 
 export default function PlaygroundPage() {
@@ -213,6 +243,7 @@ export default function PlaygroundPage() {
     const controller = new AbortController();
     abortRef.current = controller;
     const startTime = performance.now();
+    let failures: string[] = [];
 
     try {
       const res = await fetch(`${API_BASE_URL}/v1/chat/completions`, {
@@ -235,8 +266,13 @@ export default function PlaygroundPage() {
         let errMsg = `HTTP Error ${res.status}`;
         try {
           const parsed = JSON.parse(errText);
-          errMsg = parsed.error?.message || parsed.detail || errMsg;
-        } catch {}
+          failures = failureDetails(parsed?.error?.failed_attempts);
+          const message = parsed?.error?.message ?? parsed?.detail;
+          if (failures.length) errMsg = "All candidate models failed.";
+          else if (typeof message === "string") errMsg = message;
+        } catch {
+          errMsg = `HTTP Error ${res.status} (invalid server response)`;
+        }
         throw new Error(errMsg);
       }
 
@@ -370,6 +406,7 @@ export default function PlaygroundPage() {
               ? {
                   ...msg,
                   content: `⚠️ Error: ${err.message}`,
+                  failures,
                   routing: { ...msg.routing, streaming: false },
                 }
               : msg
@@ -469,7 +506,21 @@ export default function PlaygroundPage() {
                         <p className="whitespace-pre-wrap">{msg.content}</p>
                       ) : (
                         <div>
-                          {msg.content ? (
+                          {msg.failures ? (
+                            <div className="break-words">
+                              <p role="alert">{msg.content}</p>
+                              {msg.failures.length > 0 && (
+                                <details className="mt-2">
+                                  <summary className="cursor-pointer rounded focus-visible:ring-2 focus-visible:ring-primary">
+                                    View failure details ({msg.failures.length})
+                                  </summary>
+                                  <ul className="mt-2 space-y-2 text-xs leading-5">
+                                    {msg.failures.map((failure) => <li key={failure}>{failure}</li>)}
+                                  </ul>
+                                </details>
+                              )}
+                            </div>
+                          ) : msg.content ? (
                             <ChatMarkdown content={msg.content} />
                           ) : (
                             <div className="flex items-center gap-2 text-muted-soft text-xs italic">

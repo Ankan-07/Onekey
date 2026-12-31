@@ -3,7 +3,6 @@
 # Must NEVER bypass authentication on protected endpoints or emit non-OpenAI error schemas to clients.
 
 
-import base64
 from contextlib import asynccontextmanager
 import datetime
 import os
@@ -27,12 +26,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 import jwt
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 import anthropic_adapter
+from discovery import OPENROUTER_FALLBACK, invalidate_catalog, load_catalogs
 from crypto import encrypt, hash_token, mask_token
 from models import (
     OneKey,
@@ -111,28 +111,6 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
-
-
-def _encode_model_id(tier: str, model_entry: str) -> str:
-    """Encode (tier, model_entry) into an opaque URL-safe base64 string identifier."""
-    raw = f"{tier}|{model_entry}".encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("utf-8").rstrip("=")
-
-
-def _decode_model_id(model_id: str) -> Tuple[str, str]:
-    """Decode an opaque URL-safe base64 model_id into (tier, model_entry)."""
-    try:
-        padded = model_id + "=" * (-len(model_id) % 4)
-        raw = base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8")
-        parts = raw.split("|", 1)
-        if len(parts) != 2:
-            raise ValueError("Invalid format")
-        return parts[0], parts[1]
-    except Exception:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid model_id format: '{model_id}'",
-        )
 
 
 # --- Error Envelope Formatting ---
@@ -377,9 +355,19 @@ class UpdateUserModelRequest(BaseModel):
     tier: Optional[Literal["low", "medium", "high"]] = None
 
 
-class AddCustomModelRequest(BaseModel):
-    provider: str
-    model: str
+class ModelSelection(BaseModel):
+    provider: str = Field(min_length=1, max_length=64)
+    model: str = Field(
+        min_length=1, max_length=512, validation_alias=AliasChoices("model", "model_id")
+    )
+
+
+class AddTierRequest(BaseModel):
+    models: list[ModelSelection] = Field(min_length=1, max_length=500)
+    tier: Literal["low", "medium", "high"] = "medium"
+
+
+class AddCustomModelRequest(ModelSelection):
     tier: Literal["low", "medium", "high"] = "medium"
     priority: int = Field(1, ge=1)
 
@@ -557,9 +545,13 @@ def _log_request(
 # --- Management Helpers ---
 
 
-def _load_user_or_404(db: Session, user_id: str) -> User:
+def _load_user_or_404(db: Session, user_id: str, *, lock: bool = False) -> User:
     """Fetch user by ID or raise HTTP 404 Not Found."""
-    user = db.query(User).filter(User.id == user_id).first()
+    query = db.query(User).filter(User.id == user_id)
+    # A per-user row lock serializes edits even when a tier is still empty.
+    if lock:
+        query = query.with_for_update()
+    user = query.first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
@@ -756,7 +748,7 @@ def store_provider_key(
     db: Session = Depends(get_db),
 ):
     """Store an encrypted provider API key (e.g., Anthropic, Groq, Gemini) for the user."""
-    _load_user_or_404(db, user_id)
+    _load_user_or_404(db, user_id, lock=True)
     if body.provider not in SUPPORTED_PROVIDERS:
         supported = ", ".join(sorted(SUPPORTED_PROVIDERS))
         raise HTTPException(
@@ -790,7 +782,9 @@ def store_provider_key(
         db.add(key_row)
         status_str = "created"
 
+    _reset_availability(db, user_id, body.provider)
     db.commit()
+    invalidate_catalog(user_id, body.provider)
     db.refresh(key_row)
 
     return StoreKeyResponse(
@@ -837,7 +831,7 @@ def delete_provider_key(
     db: Session = Depends(get_db),
 ):
     """Hard-delete a stored provider API key entry."""
-    _load_user_or_404(db, user_id)
+    _load_user_or_404(db, user_id, lock=True)
     pk = (
         db.query(ProviderKey)
         .filter(ProviderKey.id == key_id, ProviderKey.user_id == user_id)
@@ -850,7 +844,9 @@ def delete_provider_key(
 
     deleted_info = {"id": pk.id, "provider": pk.provider, "key_label": pk.key_label}
     db.delete(pk)
+    _reset_availability(db, user_id, pk.provider)
     db.commit()
+    invalidate_catalog(user_id, deleted_info["provider"])
 
     return {"user_id": user_id, "deleted": deleted_info}
 
@@ -858,211 +854,225 @@ def delete_provider_key(
 # --- Model Override & Preference Endpoints ---
 
 
+def _reset_availability(db: Session, user_id: str, provider: str):
+    db.query(UserModel).filter(
+        UserModel.user_id == user_id, UserModel.model_entry.startswith(provider + "/")
+    ).update({"available": None}, synchronize_session=False)
+
+
+async def _discover(db: Session, user_id: str, *, refresh: bool):
+    _load_user_or_404(db, user_id)
+    keys = _load_provider_keys(db, user_id)
+    # Release the read transaction before waiting on external providers.
+    db.close()
+    catalogs = await load_catalogs(user_id, keys, refresh=refresh)
+    _load_user_or_404(db, user_id, lock=True)
+    if keys != _load_provider_keys(db, user_id):
+        raise HTTPException(
+            409, "Provider keys changed during discovery. Please refresh."
+        )
+    # An incomplete result cannot establish that a selected model disappeared.
+    confirmed = {
+        provider: {model.model for model in catalog.models}
+        for provider, catalog in catalogs.items()
+        if catalog.status == "fresh"
+    }
+    for row in db.query(UserModel).filter_by(user_id=user_id, is_custom=True):
+        provider, model = parse_model(row.model_entry)
+        if provider in confirmed:
+            row.available = model in confirmed[provider]
+    db.commit()
+    return {"user_id": user_id, "providers": catalogs}
+
+
+@app.get("/users/{user_id}/models/discover")
+async def discover_user_models(
+    user_id: str = Depends(require_jwt_user), db: Session = Depends(get_db)
+):
+    return await _discover(db, user_id, refresh=False)
+
+
+@app.post("/users/{user_id}/models/refresh")
+async def refresh_user_models(
+    user_id: str = Depends(require_jwt_user), db: Session = Depends(get_db)
+):
+    return await _discover(db, user_id, refresh=True)
+
+
+def _selection_dict(row: UserModel, connected: set[str]) -> dict:
+    provider, model = parse_model(row.model_entry)
+    return {
+        "id": str(row.id),
+        "model_id": str(row.id),
+        "provider": provider,
+        "model": model,
+        "model_entry": row.model_entry,
+        "tier": row.tier,
+        "priority": row.priority,
+        "enabled": row.enabled,
+        "is_custom": True,
+        "provider_connected": provider in connected,
+        "available": row.available,
+    }
+
+
+def _selections(db: Session, user_id: str):
+    return (
+        db.query(UserModel)
+        .filter_by(user_id=user_id, is_custom=True)
+        .order_by(UserModel.priority, UserModel.id)
+    )
+
+
 @app.get("/users/{user_id}/models")
 def get_user_models(
     user_id: str = Depends(require_jwt_user),
     db: Session = Depends(get_db),
 ):
-    """Retrieve the effective model cascade table for the user with all overrides and custom models."""
+    """List personal selections, including disconnected and disabled models."""
     _load_user_or_404(db, user_id)
-    overrides, custom_rows = _load_overrides_customs(db, user_id)
-    custom_dicts = [
-        {
-            "id": c.id,
-            "model_entry": c.model_entry,
-            "tier": c.tier,
-            "enabled": c.enabled,
-            "priority": c.priority,
-        }
-        for c in custom_rows
-    ]
-    table = build_effective_table(overrides, custom_dicts)
-
-    result = {}
-    for tier, entries in table.items():
-        result[tier] = []
-        for item in entries:
-            item_copy = dict(item)
-            if item_copy.get("is_custom"):
-                match = next(
-                    (
-                        c
-                        for c in custom_rows
-                        if c.model_entry == item["model_entry"] and c.tier == tier
-                    ),
-                    None,
-                )
-                item_copy["id"] = str(match.id) if match else item["model_entry"]
-                item_copy["model_id"] = str(match.id) if match else item["model_entry"]
-            else:
-                item_copy["model_id"] = _encode_model_id(tier, item["model_entry"])
-            result[tier].append(item_copy)
-
-    return {"user_id": user_id, "models": result}
+    connected = set(_load_provider_keys(db, user_id))
+    tiers = {"high": [], "medium": [], "low": []}
+    for row in _selections(db, user_id):
+        tiers[row.tier].append(_selection_dict(row, connected))
+    return {"user_id": user_id, "models": tiers}
 
 
-@app.put("/users/{user_id}/models/{model_id}")
-def update_user_model(
-    model_id: str,
-    body: UpdateUserModelRequest,
+def _reorder(rows: list[UserModel]) -> None:
+    for position, row in enumerate(rows, start=1):
+        row.priority = position
+
+
+async def _add_selections(
+    db: Session, user_id: str, body: AddTierRequest, priority: Optional[int] = None
+) -> list[dict]:
+    _load_user_or_404(db, user_id)
+    keys = _load_provider_keys(db, user_id)
+    db.close()
+    providers = {item.provider for item in body.models}
+    if not providers.issubset(keys):
+        raise HTTPException(400, "Connect each selected provider first.")
+    entries = [f"{item.provider}/{item.model}" for item in body.models]
+    if len(set(entries)) != len(entries):
+        raise HTTPException(409, "Duplicate models in selection.")
+    catalogs = await load_catalogs(user_id, {p: keys[p] for p in providers})
+    for provider, catalog in catalogs.items():
+        if catalog.status == "unsupported":
+            raise HTTPException(400, f"Discovery unavailable for {provider}.")
+        if catalog.status != "fresh":
+            raise HTTPException(
+                503, f"Cannot verify the full {provider} catalog. Retry later."
+            )
+    allowed = {
+        f"{p}/{m.model}"
+        for p, catalog in catalogs.items()
+        for m in catalog.models
+        if not (p == "openrouter" and m.model == OPENROUTER_FALLBACK)
+    }
+    if not set(entries).issubset(allowed):
+        raise HTTPException(400, "Select models from the current provider catalog.")
+
+    _load_user_or_404(db, user_id, lock=True)
+    if keys != _load_provider_keys(db, user_id):
+        raise HTTPException(409, "Provider keys changed. Refresh before adding models.")
+    existing = {
+        row.model_entry: row
+        for row in db.query(UserModel).filter(
+            UserModel.user_id == user_id, UserModel.model_entry.in_(entries)
+        )
+    }
+    if any(row.is_custom for row in existing.values()):
+        raise HTTPException(409, "Model already selected. Move it to change tiers.")
+    destination = _selections(db, user_id).filter_by(tier=body.tier).all()
+    added = []
+    for entry in entries:
+        # Explicit selection supersedes an old per-tier registry override.
+        row = existing.get(entry)
+        if row is None:
+            row = UserModel(user_id=user_id, model_entry=entry)
+            db.add(row)
+        row.is_custom = True
+        row.tier = body.tier
+        row.enabled = True
+        row.available = True
+        added.append(row)
+    index = priority - 1 if priority else len(destination)
+    destination[index:index] = added
+    _reorder(destination)
+    db.flush()
+    result = [_selection_dict(row, set(keys)) for row in added]
+    db.commit()
+    return result
+
+
+@app.post("/users/{user_id}/models/tier")
+async def add_models_to_tier(
+    body: AddTierRequest,
     user_id: str = Depends(require_jwt_user),
     db: Session = Depends(get_db),
 ):
-    """Update enable state, priority, or tier override for a model entry."""
-    _load_user_or_404(db, user_id)
-
-    if model_id.isdigit():
-        custom_model = (
-            db.query(UserModel)
-            .filter(
-                UserModel.id == int(model_id),
-                UserModel.user_id == user_id,
-                UserModel.is_custom,
-            )
-            .first()
-        )
-        if not custom_model:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Custom model not found"
-            )
-
-        if body.enabled is not None:
-            custom_model.enabled = body.enabled
-        if body.priority is not None:
-            custom_model.priority = body.priority
-        if body.tier is not None:
-            custom_model.tier = body.tier
-        db.commit()
-        return {"user_id": user_id, "model_id": model_id, "updated": True}
-
-    tier, model_entry = _decode_model_id(model_id)
-    override = (
-        db.query(UserModel)
-        .filter(
-            UserModel.user_id == user_id,
-            UserModel.model_entry == model_entry,
-            UserModel.tier == tier,
-            not UserModel.is_custom,
-        )
-        .first()
-    )
-
-    if not override:
-        provider = parse_model(model_entry)[0]
-        override = UserModel(
-            user_id=user_id,
-            provider=provider,
-            model_entry=model_entry,
-            tier=tier,
-            enabled=body.enabled if body.enabled is not None else True,
-            priority=body.priority if body.priority is not None else 0,
-            is_custom=False,
-        )
-        db.add(override)
-    else:
-        if body.enabled is not None:
-            override.enabled = body.enabled
-        if body.priority is not None:
-            override.priority = body.priority
-        if body.tier is not None:
-            override.tier = body.tier
-
-    db.commit()
-    return {"user_id": user_id, "model_id": model_id, "updated": True}
+    added = await _add_selections(db, user_id, body)
+    return {"user_id": user_id, "models": added}
 
 
 @app.post("/users/{user_id}/models")
-def add_custom_model(
+async def add_custom_model(
     body: AddCustomModelRequest,
     user_id: str = Depends(require_jwt_user),
     db: Session = Depends(get_db),
 ):
-    """Add a user custom model to the cascade."""
-    _load_user_or_404(db, user_id)
+    """Keep the single-model form subject to the same catalog checks."""
+    request = AddTierRequest(models=[body], tier=body.tier)
+    added = await _add_selections(db, user_id, request, body.priority)
+    return {"user_id": user_id, "model": added[0]}
 
-    if body.provider not in SUPPORTED_PROVIDERS:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported provider '{body.provider}'. Supported: {SUPPORTED_PROVIDERS}",
-        )
 
-    model_entry = (
-        body.model
-        if body.model.startswith(f"{body.provider}/")
-        else f"{body.provider}/{body.model}"
-    )
+def _selection_for_edit(db: Session, user_id: str, model_id: int) -> UserModel:
+    _load_user_or_404(db, user_id, lock=True)
+    row = _selections(db, user_id).filter_by(id=model_id).first()
+    if row is None:
+        raise HTTPException(404, "Selected model not found.")
+    return row
 
-    custom = UserModel(
-        user_id=user_id,
-        provider=body.provider,
-        model_entry=model_entry,
-        tier=body.tier,
-        priority=body.priority,
-        enabled=True,
-        is_custom=True,
-    )
-    db.add(custom)
+
+@app.put("/users/{user_id}/models/{model_id}")
+def update_user_model(
+    body: UpdateUserModelRequest,
+    model_id: int = Path(ge=1, le=2147483647),
+    user_id: str = Depends(require_jwt_user),
+    db: Session = Depends(get_db),
+):
+    if body.enabled is None and body.priority is None and body.tier is None:
+        raise HTTPException(400, "Specify enabled, priority or tier.")
+    row = _selection_for_edit(db, user_id, model_id)
+    if body.enabled is not None:
+        row.enabled = body.enabled
+    if body.tier and body.tier != row.tier:
+        siblings = _selections(db, user_id).filter(UserModel.id != row.id)
+        _reorder(siblings.filter_by(tier=row.tier).all())
+        destination = siblings.filter_by(tier=body.tier).all()
+        row.tier = body.tier
+        _reorder(destination + [row])
+    elif body.priority is not None:
+        tier = _selections(db, user_id).filter_by(tier=row.tier).all()
+        tier.remove(row)
+        tier.insert(min(body.priority - 1, len(tier)), row)
+        _reorder(tier)
     db.commit()
-    db.refresh(custom)
-
-    return {
-        "user_id": user_id,
-        "model": {
-            "id": custom.id,
-            "model_id": str(custom.id),
-            "provider": custom.provider,
-            "model_entry": custom.model_entry,
-            "tier": custom.tier,
-            "priority": custom.priority,
-            "enabled": custom.enabled,
-            "is_custom": True,
-        },
-    }
+    return {"user_id": user_id, "model_id": str(model_id), "updated": True}
 
 
 @app.delete("/users/{user_id}/models/{model_id}")
 def delete_user_model(
-    model_id: str,
+    model_id: int = Path(ge=1, le=2147483647),
     user_id: str = Depends(require_jwt_user),
     db: Session = Depends(get_db),
 ):
-    """Delete a custom user model or remove a model override back to default."""
-    _load_user_or_404(db, user_id)
-
-    if model_id.isdigit():
-        custom = (
-            db.query(UserModel)
-            .filter(
-                UserModel.id == int(model_id),
-                UserModel.user_id == user_id,
-                UserModel.is_custom,
-            )
-            .first()
-        )
-        if not custom:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Custom model not found"
-            )
-        db.delete(custom)
-        db.commit()
-        return {"user_id": user_id, "deleted_model_id": model_id}
-
-    tier, model_entry = _decode_model_id(model_id)
-    override = (
-        db.query(UserModel)
-        .filter(
-            UserModel.user_id == user_id,
-            UserModel.model_entry == model_entry,
-            UserModel.tier == tier,
-            not UserModel.is_custom,
-        )
-        .first()
-    )
-    if override:
-        db.delete(override)
-        db.commit()
-
-    return {"user_id": user_id, "reset_model_id": model_id}
+    row = _selection_for_edit(db, user_id, model_id)
+    db.delete(row)
+    _reorder(_selections(db, user_id).filter_by(tier=row.tier).all())
+    db.commit()
+    return {"user_id": user_id, "deleted_model_id": str(model_id)}
 
 
 @app.get("/users/{user_id}/preferences")
@@ -1386,17 +1396,8 @@ def list_v1_models(
     configured_providers = set(configured_keys.keys())
 
     if configured_providers:
-        overrides, custom_rows = _load_overrides_customs(db, user_id)
-        custom_dicts = [
-            {
-                "model_entry": c.model_entry,
-                "tier": c.tier,
-                "enabled": c.enabled,
-                "priority": c.priority,
-            }
-            for c in custom_rows
-        ]
-        eff_table = build_effective_table(overrides, custom_dicts)
+        overrides, customs = _load_overrides_customs(db, user_id)
+        eff_table = build_effective_table(overrides, customs)
 
         pref = (
             db.query(UserPreference).filter(UserPreference.user_id == user_id).first()
@@ -1581,14 +1582,21 @@ async def _stream_chat(
 
 def _load_overrides_customs(
     db: Session, user_id: str
-) -> Tuple[Dict[Tuple[str, str], Dict[str, Any]], List[UserModel]]:
+) -> Tuple[Dict[Tuple[str, str], Dict[str, Any]], List[Dict[str, Any]]]:
     """Load per-user UserModel overrides and custom models."""
     rows = db.query(UserModel).filter(UserModel.user_id == user_id).all()
     overrides: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    customs: List[UserModel] = []
+    customs: List[Dict[str, Any]] = []
     for r in rows:
         if r.is_custom:
-            customs.append(r)
+            customs.append(
+                {
+                    "model_entry": r.model_entry,
+                    "tier": r.tier,
+                    "enabled": r.enabled,
+                    "priority": r.priority,
+                }
+            )
         else:
             overrides[(r.model_entry, r.tier)] = {
                 "enabled": r.enabled,

@@ -172,7 +172,7 @@ class UserModel(Base):
 
     __tablename__ = "user_models"
     __table_args__ = (
-        UniqueConstraint("user_id", "model_entry", "tier", name="uq_user_model_tier"),
+        UniqueConstraint("user_id", "model_entry", name="uq_user_model"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -184,6 +184,8 @@ class UserModel(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     priority: Mapped[int] = mapped_column(Integer, default=0)
     is_custom: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Null means no complete catalog has confirmed availability yet.
+    available: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
 
 
 class UserPreference(Base):
